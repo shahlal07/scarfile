@@ -2,6 +2,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/scarfile)](https://pypi.org/project/scarfile/)
 [![CI](https://github.com/zorzalabs/scarfile/actions/workflows/ci.yml/badge.svg)](https://github.com/zorzalabs/scarfile/actions/workflows/ci.yml)
+[![Glama MCP Server](https://glama.ai/mcp/servers/zorzalabs/scarfile/badges/score.svg)](https://glama.ai/mcp/servers/zorzalabs/scarfile)
 
 ![scarfile demo](assets/demo.gif)
 
