@@ -1,0 +1,6 @@
+- id: scarfile-check
+  name: scarfile check
+  description: Check staged git diff against AST-anchored git history scars and pinned rules.
+  entry: scarfile check --staged --strict
+  language: python
+  pass_filenames: false

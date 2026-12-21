@@ -1,0 +1,724 @@
+"""Subprocess-based git history miner for fragile commits, reverts, and hotspots."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+SymbolResolver = Callable[[str, str, str], Sequence[str]]
+
+RECORD_SEP = "\x1e"
+FIELD_SEP = "\x1f"
+GIT_LOG_FORMAT = "%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1f"
+
+SIGNAL_PRIORITY: tuple[str, ...] = (
+    "revert",
+    "regression",
+    "race_condition",
+    "workaround",
+    "hotfix",
+    "bugfix",
+    "issue_ref",
+)
+
+HOTSPOT_ELIGIBLE_SIGNALS: frozenset[str] = frozenset(
+    {
+        "revert",
+        "regression",
+        "race_condition",
+        "workaround",
+        "hotfix",
+        "bugfix",
+    }
+)
+
+# Patterns for high-signal commit classification.
+_EXPLICIT_REVERT_SUBJECT_RE = re.compile(r"^\s*revert\b(?:\s*[\"'`:]|$)", re.IGNORECASE)
+_EXPLICIT_REVERT_BODY_RE = re.compile(r"\bthis\s+reverts\s+commit\s+[0-9a-f]{7,40}\b", re.IGNORECASE)
+_GENERAL_REVERT_RE = re.compile(r"\brevert(?:s|ed|ing)?\b", re.IGNORECASE)
+
+_REGRESSION_RE = re.compile(
+    r"\b(?:regress(?:ion|ed|es|ing)?|breakage|broke(?:n)?|introduced\s+(?:in|by))\b",
+    re.IGNORECASE,
+)
+
+_RACE_RE = re.compile(
+    r"\b(?:race(?:\s+condition)?|data\s+race|deadlock(?:s|ed)?|flak(?:y|iness)|"
+    r"concurrency\s+(?:bug|issue|fix)|thread[- ]?safe(?:ty)?|timing\s+(?:bug|issue))\b",
+    re.IGNORECASE,
+)
+
+_WORKAROUND_RE = re.compile(
+    r"\b(?:work[- ]?around|hack(?:y|s)?|kludge|temp(?:orary)?\s+fix|"
+    r"band[- ]?aid|fragile|quirk|do\s+not\s+(?:remove|delete|touch))\b",
+    re.IGNORECASE,
+)
+
+_HOTFIX_RE = re.compile(
+    r"\b(?:hot[- ]?fix(?:es|ed)?|emergency\s+(?:fix|patch)|urgent\s+fix|"
+    r"critical\s+fix|roll[- ]?back|incident|outage)\b",
+    re.IGNORECASE,
+)
+
+_CONVENTIONAL_FIX_RE = re.compile(r"^\s*fix(?:\([^)]+\))?!?:", re.IGNORECASE)
+_BUGFIX_RE = re.compile(
+    r"\b(?:fix(?:es|ed|ing)?|bug(?:fix|s)?|crash(?:es|ed|ing)?|panic(?:s|ked)?|"
+    r"memory\s+leak|segfault|null\s+pointer|off[- ]by[- ]one|edge[- ]?case|"
+    r"corrupt(?:ion|ed)?)\b",
+    re.IGNORECASE,
+)
+
+# Lightweight noise-filter patterns for pure typo, formatting, and docs-only commits.
+_NOISE_PREFIX_RE = re.compile(r"^\s*(?:docs|style)(?:\([^)]+\))?!?:", re.IGNORECASE)
+_NOISE_SUBJECT_RE = re.compile(
+    r"\b(?:typos?|spell(?:ing|check)?|misspell(?:ed|ing)?|grammar|"
+    r"format(?:ting|ted)|reformat(?:ting|ted)?|auto[- ]?format|code\s+format|"
+    r"lint(?:ing|er)?|ruff|black|isort|prettier|eslint|gofmt|rustfmt|clang-format|"
+    r"indentation|trailing\s+whitespace|whitespace\s+(?:only|cleanup|fix)|"
+    r"import\s+sort(?:ing)?|sort\s+imports|docstrings?|comments?\s+only)\b",
+    re.IGNORECASE,
+)
+_REAL_BUG_GUARD_RE = re.compile(
+    r"\b(?:crash(?:es|ed|ing)?|panic(?:s|ked)?|memory\s+leak|segfault|"
+    r"null\s+pointer|off[- ]by[- ]one|edge[- ]?case|corrupt(?:ion|ed)?|"
+    r"security|vulnerab|overflow|underflow|exception|deadlock|race)\b",
+    re.IGNORECASE,
+)
+_HIGH_SEVERITY_SIGNALS: frozenset[str] = frozenset(
+    {"revert", "regression", "race_condition", "workaround", "hotfix"}
+)
+_DOC_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {".md", ".mdx", ".rst", ".txt", ".adoc", ".asciidoc", ".org"}
+)
+_DOC_FILE_BASENAMES: frozenset[str] = frozenset(
+    {"readme", "license", "licence", "changelog", "changes", "authors", "notice", "copying"}
+)
+
+_DIFF_GIT_HEADER_RE = re.compile(
+    r'^diff --git (?:"?a/(.+?)"?|a/(\S+)) (?:"?b/(.+?)"?|b/(\S+))$'
+)
+
+_HASH_ISSUE_RE = re.compile(r"(?:^|[\s(\[,:])(#\d+)\b")
+_TRACKER_ISSUE_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")
+
+_IGNORED_TRACKER_PREFIXES: frozenset[str] = frozenset(
+    {
+        "AES",
+        "ANSI",
+        "API",
+        "ARM",
+        "ASCII",
+        "AV",
+        "AWS",
+        "BASE",
+        "CLI",
+        "CPU",
+        "CSS",
+        "CSV",
+        "DNS",
+        "EC",
+        "ECMA",
+        "ES",
+        "GCP",
+        "GPU",
+        "GRPC",
+        "GUI",
+        "H",
+        "HDD",
+        "HDMI",
+        "HTML",
+        "HTTP",
+        "IEEE",
+        "IP",
+        "IPV",
+        "ISO",
+        "JPEG",
+        "JS",
+        "JSON",
+        "JWT",
+        "MAC",
+        "MIME",
+        "MP",
+        "MPEG",
+        "OAUTH",
+        "OIDC",
+        "OS",
+        "PCI",
+        "PDF",
+        "PEP",
+        "PNG",
+        "PY",
+        "RAM",
+        "REST",
+        "RFC",
+        "S",
+        "SAML",
+        "SDK",
+        "SHA",
+        "SQL",
+        "SSD",
+        "SSL",
+        "TCP",
+        "TLS",
+        "TOML",
+        "TS",
+        "UDP",
+        "USB",
+        "UTF",
+        "UUID",
+        "V",
+        "VP",
+        "WIN",
+        "X",
+        "XML",
+        "YAML",
+    }
+)
+
+
+class GitMinerError(RuntimeError):
+    """Raised when a git repository cannot be inspected."""
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """Single file status entry from `git log --name-status`."""
+
+    status: str
+    path: str
+    canonical_path: str
+    old_path: str | None = None
+
+
+@dataclass(frozen=True)
+class MinedCommit:
+    """Parsed git commit with file changes and detected fragility signals."""
+
+    commit_hash: str
+    parents: tuple[str, ...]
+    author_name: str
+    author_email: str
+    authored_at: str
+    subject: str
+    body: str
+    is_merge: bool
+    changes: tuple[FileChange, ...]
+    canonical_files: tuple[str, ...]
+    matched_signals: tuple[str, ...]
+    issue_refs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MinedInvariant:
+    """High-signal invariant extracted from git history."""
+
+    file_path: str
+    commit_hash: str
+    signal_type: str
+    confidence: float
+    summary: str
+    created_at: str
+    symbol_id: str = ""
+
+
+@dataclass(frozen=True)
+class MineResult:
+    """Output of mining a git repository."""
+
+    repo_root: Path
+    commits: list[MinedCommit]
+    invariants: list[MinedInvariant]
+
+
+@dataclass(frozen=True)
+class SignalClassification:
+    """Classification output for a commit message."""
+
+    primary_signal: str | None
+    confidence: float
+    matched_signals: tuple[str, ...]
+    issue_refs: tuple[str, ...]
+
+
+def _run_git(repo_path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo_path), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise GitMinerError("`git` executable not found in PATH.") from exc
+
+
+def resolve_repo_root(repo_path: Path) -> Path:
+    """Resolve the top-level git directory for a path."""
+    target = Path(repo_path).expanduser().resolve()
+    if not target.exists():
+        raise GitMinerError(f"Repository path does not exist: {target}")
+    probe = target if target.is_dir() else target.parent
+    result = _run_git(probe, ["rev-parse", "--show-toplevel"])
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "not a git repository"
+        raise GitMinerError(f"Not a git repository ({target}): {detail}")
+    return Path(result.stdout.strip()).resolve()
+
+
+def _has_commits(repo_root: Path) -> bool:
+    result = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def extract_issue_refs(text: str) -> tuple[str, ...]:
+    """Extract unique issue references like `#123` or `PROJ-456` from commit text."""
+    seen: list[str] = []
+    for match in _HASH_ISSUE_RE.finditer(text):
+        ref = match.group(1)
+        if ref not in seen:
+            seen.append(ref)
+    for match in _TRACKER_ISSUE_RE.finditer(text):
+        ref = match.group(1)
+        prefix = ref.split("-", 1)[0]
+        if prefix in _IGNORED_TRACKER_PREFIXES:
+            continue
+        if ref not in seen:
+            seen.append(ref)
+    return tuple(seen)
+
+
+def classify_commit_message(subject: str, body: str = "") -> SignalClassification:
+    """Classify a commit's subject and body into fragility/regression signals."""
+    full_text = f"{subject}\n{body}".strip()
+    scores: dict[str, float] = {}
+
+    if _EXPLICIT_REVERT_SUBJECT_RE.search(subject) or _EXPLICIT_REVERT_BODY_RE.search(body):
+        scores["revert"] = 0.95
+    elif _GENERAL_REVERT_RE.search(subject):
+        scores["revert"] = 0.85
+
+    if _REGRESSION_RE.search(full_text):
+        scores["regression"] = 0.90
+
+    if _RACE_RE.search(full_text):
+        scores["race_condition"] = 0.90
+
+    if _WORKAROUND_RE.search(full_text):
+        scores["workaround"] = 0.85
+
+    if _HOTFIX_RE.search(full_text):
+        scores["hotfix"] = 0.88
+
+    if _CONVENTIONAL_FIX_RE.search(subject):
+        scores["bugfix"] = 0.80
+    elif _BUGFIX_RE.search(full_text):
+        scores["bugfix"] = 0.75
+
+    issue_refs = extract_issue_refs(full_text)
+    if issue_refs:
+        scores["issue_ref"] = 0.60
+
+    ordered_signals = tuple(sig for sig in SIGNAL_PRIORITY if sig in scores)
+    if not ordered_signals:
+        return SignalClassification(
+            primary_signal=None,
+            confidence=0.0,
+            matched_signals=(),
+            issue_refs=(),
+        )
+
+    primary = ordered_signals[0]
+    base_confidence = scores[primary]
+    boost = 0.04 * (len(ordered_signals) - 1)
+    confidence = min(0.99, round(base_confidence + boost, 2))
+    return SignalClassification(
+        primary_signal=primary,
+        confidence=confidence,
+        matched_signals=ordered_signals,
+        issue_refs=issue_refs,
+    )
+
+
+def _is_doc_file(file_path: str) -> bool:
+    p = Path(file_path)
+    if p.suffix.lower() in _DOC_FILE_EXTENSIONS:
+        return True
+    stem = p.stem.lower()
+    return stem in _DOC_FILE_BASENAMES and p.suffix == ""
+
+
+def is_noise_commit(
+    subject: str,
+    body: str,
+    canonical_files: Sequence[str],
+    classification: SignalClassification,
+) -> bool:
+    """Return True for pure typo, formatting, or docs-only commits."""
+    if canonical_files and all(_is_doc_file(f) for f in canonical_files):
+        return True
+
+    if _NOISE_PREFIX_RE.search(subject) and classification.primary_signal != "revert":
+        return True
+
+    if classification.primary_signal in _HIGH_SEVERITY_SIGNALS:
+        return False
+
+    if _NOISE_SUBJECT_RE.search(subject):
+        full_text = f"{subject}\n{body}"
+        if not _REAL_BUG_GUARD_RE.search(full_text):
+            return True
+
+    return False
+
+
+def _normalize_git_path(path: str) -> str:
+    normalized = path.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.lstrip("/")
+
+
+def _extract_diff_header_path(line: str, prefix: str) -> str | None:
+    raw = line[len(prefix) :].strip()
+    if raw == "/dev/null":
+        return None
+    if raw.startswith('"') and raw.endswith('"'):
+        raw = raw[1:-1]
+    if raw.startswith(("b/", "a/")):
+        raw = raw[2:]
+    return _normalize_git_path(raw)
+
+
+def _split_diff_by_file(raw_diff: str) -> dict[str, str]:
+    """Split unified `git show` / `git diff` output into per-file diff chunks."""
+    if not raw_diff:
+        return {}
+
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in raw_diff.splitlines():
+        if line.startswith("diff --git "):
+            if current:
+                sections.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        sections.append(current)
+
+    by_file: dict[str, str] = {}
+    for section in sections:
+        target_path: str | None = None
+        fallback_path: str | None = None
+        match = _DIFF_GIT_HEADER_RE.match(section[0])
+        if match:
+            b_path = match.group(3) or match.group(4)
+            a_path = match.group(1) or match.group(2)
+            fallback_path = _normalize_git_path(b_path or a_path or "")
+
+        for line in section[1:]:
+            if line.startswith("rename to "):
+                target_path = _normalize_git_path(line[len("rename to ") :])
+            elif line.startswith("+++ "):
+                parsed = _extract_diff_header_path(line, "+++ ")
+                if parsed is not None:
+                    target_path = parsed
+                break
+
+        key = target_path or fallback_path
+        if key:
+            by_file[key] = "\n".join(section) + "\n"
+
+    return by_file
+
+
+def get_file_at_commit(repo_root: Path, commit_hash: str, file_path: str) -> str | None:
+    """Return file contents at `<commit_hash>:<file_path>`, or None if unavailable/binary."""
+    norm = _normalize_git_path(file_path)
+    result = _run_git(repo_root, ["show", f"{commit_hash}:{norm}"])
+    if result.returncode != 0 or "\x00" in result.stdout:
+        return None
+    return result.stdout
+
+
+def get_staged_file(repo_root: Path, file_path: str) -> str | None:
+    """Return staged file contents from the git index (`:<file_path>`), or None."""
+    norm = _normalize_git_path(file_path)
+    result = _run_git(repo_root, ["show", f":{norm}"])
+    if result.returncode != 0 or "\x00" in result.stdout:
+        return None
+    return result.stdout
+
+
+def get_commit_file_diffs(repo_root: Path, commit_hash: str) -> dict[str, str]:
+    """Return per-file `-U0` unified diffs for a single commit (handles root and merge commits)."""
+    result = _run_git(
+        repo_root,
+        [
+            "show",
+            "--no-color",
+            "--format=",
+            "--unified=0",
+            "-M",
+            "--diff-merges=first-parent",
+            commit_hash,
+        ],
+    )
+    if result.returncode != 0 or not result.stdout:
+        return {}
+    return _split_diff_by_file(result.stdout)
+
+
+def get_working_tree_diff(repo_root: Path, *, staged: bool = False) -> str:
+    """Return `-U0` unified git diff for unstaged or staged (`--cached`) changes."""
+    cmd = ["diff", "--no-color", "--unified=0", "-M"]
+    if staged:
+        cmd.append("--cached")
+    result = _run_git(repo_root, cmd)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "git diff failed"
+        raise GitMinerError(f"git diff failed in {repo_root}: {detail}")
+    return result.stdout
+
+
+def _parse_name_status_z(
+    raw_files_section: str,
+    rename_map: dict[str, str],
+) -> tuple[tuple[FileChange, ...], tuple[str, ...]]:
+    """Parse NUL-delimited `--name-status -z` tokens while tracking file renames."""
+    cleaned = raw_files_section.lstrip("\r\n\x00")
+    if not cleaned:
+        return (), ()
+
+    tokens = [tok for tok in cleaned.split("\x00") if tok]
+    changes: list[FileChange] = []
+    canonical_seen: list[str] = []
+
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        status = tokens[idx]
+        idx += 1
+        code = status[0] if status else ""
+        if code in ("R", "C"):
+            if idx + 1 >= total:
+                break
+            old_path = _normalize_git_path(tokens[idx])
+            new_path = _normalize_git_path(tokens[idx + 1])
+            idx += 2
+            canonical = rename_map.get(new_path, new_path)
+            if code == "R" and old_path:
+                rename_map[old_path] = canonical
+            changes.append(
+                FileChange(
+                    status=status,
+                    path=new_path,
+                    canonical_path=canonical,
+                    old_path=old_path,
+                )
+            )
+            if canonical and canonical not in canonical_seen:
+                canonical_seen.append(canonical)
+        else:
+            if idx >= total:
+                break
+            path = _normalize_git_path(tokens[idx])
+            idx += 1
+            canonical = rename_map.get(path, path)
+            changes.append(
+                FileChange(
+                    status=status,
+                    path=path,
+                    canonical_path=canonical,
+                )
+            )
+            if canonical and canonical not in canonical_seen:
+                canonical_seen.append(canonical)
+
+    return tuple(changes), tuple(canonical_seen)
+
+
+def _build_invariant_summary(
+    subject: str,
+    classification: SignalClassification,
+) -> str:
+    extras: list[str] = []
+    secondary = [
+        sig
+        for sig in classification.matched_signals
+        if sig not in (classification.primary_signal, "issue_ref")
+    ]
+    if secondary:
+        extras.append(f"also: {', '.join(secondary)}")
+    missing_refs = [ref for ref in classification.issue_refs if ref not in subject]
+    if missing_refs:
+        extras.append(f"refs: {', '.join(missing_refs)}")
+    if not extras:
+        return subject
+    return f"{subject} [{'; '.join(extras)}]"
+
+
+def mine_repository(
+    repo_path: str | Path,
+    *,
+    max_commits: int | None = None,
+    hotspot_threshold: int = 3,
+    symbol_resolver: SymbolResolver | None = None,
+) -> MineResult:
+    """Mine git log for high-signal regression, revert, workaround, and hotspot invariants."""
+    repo_root = resolve_repo_root(Path(repo_path))
+    if not _has_commits(repo_root):
+        return MineResult(repo_root=repo_root, commits=[], invariants=[])
+
+    cmd = [
+        "log",
+        "--no-color",
+        "-M",
+        "--diff-merges=first-parent",
+        "--name-status",
+        "-z",
+        f"--format={GIT_LOG_FORMAT}",
+    ]
+    if max_commits is not None:
+        if max_commits <= 0:
+            return MineResult(repo_root=repo_root, commits=[], invariants=[])
+        cmd.extend(["-n", str(max_commits)])
+
+    result = _run_git(repo_root, cmd)
+    if result.returncode != 0:
+        stderr = result.stderr.strip()
+        lowered = stderr.lower()
+        if "does not have any commits yet" in lowered or "bad default revision" in lowered:
+            return MineResult(repo_root=repo_root, commits=[], invariants=[])
+        raise GitMinerError(f"git log failed in {repo_root}: {stderr}")
+
+    raw_output = result.stdout
+    if not raw_output:
+        return MineResult(repo_root=repo_root, commits=[], invariants=[])
+
+    commits: list[MinedCommit] = []
+    invariants: list[MinedInvariant] = []
+    rename_map: dict[str, str] = {}
+    hotspot_commits_by_file: dict[str, list[MinedCommit]] = defaultdict(list)
+
+    for chunk in raw_output.split(RECORD_SEP):
+        if not chunk:
+            continue
+        parts = chunk.split(FIELD_SEP, 7)
+        if len(parts) < 8:
+            continue
+        commit_hash = parts[0].strip()
+        if not commit_hash:
+            continue
+        parents = tuple(p for p in parts[1].strip().split() if p)
+        author_name = parts[2].strip()
+        author_email = parts[3].strip()
+        authored_at = parts[4].strip()
+        subject = parts[5].strip()
+        body = parts[6].strip()
+        raw_files_section = parts[7]
+
+        is_merge = len(parents) > 1
+        changes, canonical_files = _parse_name_status_z(raw_files_section, rename_map)
+        classification = classify_commit_message(subject, body)
+
+        mined_commit = MinedCommit(
+            commit_hash=commit_hash,
+            parents=parents,
+            author_name=author_name,
+            author_email=author_email,
+            authored_at=authored_at,
+            subject=subject,
+            body=body,
+            is_merge=is_merge,
+            changes=changes,
+            canonical_files=canonical_files,
+            matched_signals=classification.matched_signals,
+            issue_refs=classification.issue_refs,
+        )
+        commits.append(mined_commit)
+
+        if classification.primary_signal is None or not canonical_files:
+            continue
+
+        if is_noise_commit(subject, body, canonical_files, classification):
+            continue
+
+        summary = _build_invariant_summary(subject, classification)
+
+        # Map each canonical path to its FileChange at this commit for AST anchoring.
+        change_by_canonical: dict[str, FileChange] = {}
+        for change in changes:
+            if change.canonical_path and change.canonical_path not in change_by_canonical:
+                change_by_canonical[change.canonical_path] = change
+
+        file_diffs: dict[str, str] = {}
+        if symbol_resolver is not None:
+            file_diffs = get_commit_file_diffs(repo_root, commit_hash)
+
+        for file_path in canonical_files:
+            resolved_symbols: list[str] = []
+            if symbol_resolver is not None:
+                change = change_by_canonical.get(file_path)
+                if change is not None and not change.status.startswith("D"):
+                    file_diff = file_diffs.get(change.path, "")
+                    if file_diff:
+                        source = get_file_at_commit(repo_root, commit_hash, change.path)
+                        if source is not None:
+                            seen_syms: set[str] = set()
+                            for sym_id in symbol_resolver(file_path, source, file_diff):
+                                if sym_id and sym_id not in seen_syms:
+                                    seen_syms.add(sym_id)
+                                    resolved_symbols.append(sym_id)
+
+            symbol_ids = resolved_symbols or [""]
+            for sym_id in symbol_ids:
+                invariants.append(
+                    MinedInvariant(
+                        file_path=file_path,
+                        commit_hash=commit_hash,
+                        signal_type=classification.primary_signal,
+                        confidence=classification.confidence,
+                        summary=summary,
+                        created_at=authored_at,
+                        symbol_id=sym_id,
+                    )
+                )
+
+            if classification.primary_signal in HOTSPOT_ELIGIBLE_SIGNALS:
+                hotspot_commits_by_file[file_path].append(mined_commit)
+
+    if hotspot_threshold > 0:
+        for file_path, fix_commits in sorted(hotspot_commits_by_file.items()):
+            if len(fix_commits) >= hotspot_threshold:
+                latest = fix_commits[0]
+                confidence = min(
+                    0.95,
+                    round(0.70 + 0.05 * (len(fix_commits) - hotspot_threshold + 1), 2),
+                )
+                invariants.append(
+                    MinedInvariant(
+                        file_path=file_path,
+                        commit_hash=latest.commit_hash,
+                        signal_type="hotspot",
+                        confidence=confidence,
+                        summary=(
+                            f"Repeated-fix hotspot: {len(fix_commits)} fix/regression commits "
+                            f"touched {file_path} (latest: {latest.subject})"
+                        ),
+                        created_at=latest.authored_at,
+                        symbol_id="",
+                    )
+                )
+
+    return MineResult(
+        repo_root=repo_root,
+        commits=commits,
+        invariants=invariants,
+    )

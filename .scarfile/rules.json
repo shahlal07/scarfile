@@ -1,0 +1,9 @@
+[
+  {
+    "id": "e37b19539577",
+    "symbol_id": "",
+    "file_path": "src/scarfile/mcp_server.py",
+    "rule": "Never write logs or Rich output to stdout \u2014 breaks stdio JSON-RPC framing.",
+    "created_at": "2026-12-21T18:16:28.447768+00:00"
+  }
+]

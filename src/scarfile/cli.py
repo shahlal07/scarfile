@@ -1,0 +1,526 @@
+"""Typer + Rich command-line interface for scarfile."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from scarfile.ast_anchor import map_diff_to_symbols
+from scarfile.checker import check_repository
+from scarfile.git_miner import GitMinerError, mine_repository, resolve_repo_root
+from scarfile.store import (
+    DEFAULT_DB_RELATIVE_PATH,
+    DEFAULT_RULES_RELATIVE_PATH,
+    CommitRecord,
+    InvariantRecord,
+    RuleStore,
+    ScarStore,
+    normalize_repo_path,
+)
+
+app = typer.Typer(
+    name="scarfile",
+    help="Mine git history for fragile bugfixes, reverts, and workarounds.",
+    no_args_is_help=True,
+)
+
+console = Console()
+err_console = Console(stderr=True)
+
+SIGNAL_STYLES: dict[str, str] = {
+    "pinned": "bold white on red",
+    "revert": "bold red",
+    "regression": "red",
+    "race_condition": "bold magenta",
+    "hotfix": "bold yellow",
+    "workaround": "yellow",
+    "hotspot": "bold dark_orange",
+    "bugfix": "cyan",
+    "issue_ref": "blue",
+}
+
+
+def _resolve_target_file(file_arg: str, repo_root: Path | None) -> str:
+    candidate = Path(file_arg)
+    if repo_root is not None:
+        if candidate.is_absolute():
+            try:
+                rel = candidate.resolve().relative_to(repo_root)
+                return normalize_repo_path(rel.as_posix())
+            except ValueError:
+                pass
+        else:
+            joined = (Path.cwd() / candidate).resolve()
+            try:
+                rel = joined.relative_to(repo_root)
+                return normalize_repo_path(rel.as_posix())
+            except ValueError:
+                pass
+    return normalize_repo_path(file_arg)
+
+
+def _format_signal(signal_type: str) -> Text:
+    style = SIGNAL_STYLES.get(signal_type, "white")
+    return Text(signal_type, style=style)
+
+
+def _resolve_diff_symbols(file_path: str, source: str, file_diff: str) -> list[str]:
+    return [sym.symbol_id for sym in map_diff_to_symbols(source, file_path, file_diff)]
+
+
+@app.command()
+def scan(
+    repo: Annotated[
+        Path,
+        typer.Argument(help="Path to the git repository to scan."),
+    ] = Path("."),
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            "-d",
+            help="SQLite database path (defaults to <repo>/.scarfile/scarfile.db).",
+        ),
+    ] = None,
+    max_commits: Annotated[
+        int | None,
+        typer.Option(
+            "--max-commits",
+            "-n",
+            min=1,
+            help="Maximum number of commits to inspect.",
+        ),
+    ] = None,
+    hotspot_threshold: Annotated[
+        int,
+        typer.Option(
+            "--hotspot-threshold",
+            min=2,
+            help="Minimum fix/regression commits on a file to flag a hotspot.",
+        ),
+    ] = 3,
+    reset: Annotated[
+        bool,
+        typer.Option(
+            "--reset",
+            help="Clear existing database entries before writing new scan results.",
+        ),
+    ] = False,
+) -> None:
+    """Scan a git repository and persist mined commits and AST-anchored invariants to SQLite."""
+    try:
+        result = mine_repository(
+            repo,
+            max_commits=max_commits,
+            hotspot_threshold=hotspot_threshold,
+            symbol_resolver=_resolve_diff_symbols,
+        )
+    except GitMinerError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    db_path = (
+        db.expanduser().resolve()
+        if db is not None
+        else result.repo_root / DEFAULT_DB_RELATIVE_PATH
+    )
+
+    commit_records = [
+        CommitRecord(
+            commit_hash=commit.commit_hash,
+            author_name=commit.author_name,
+            author_email=commit.author_email,
+            authored_at=commit.authored_at,
+            subject=commit.subject,
+            body=commit.body,
+            is_merge=commit.is_merge,
+            files_changed=commit.canonical_files,
+        )
+        for commit in result.commits
+    ]
+    invariant_records = [
+        InvariantRecord(
+            symbol_id=inv.symbol_id,
+            file_path=inv.file_path,
+            commit_hash=inv.commit_hash,
+            signal_type=inv.signal_type,
+            confidence=inv.confidence,
+            summary=inv.summary,
+            created_at=inv.created_at,
+        )
+        for inv in result.invariants
+    ]
+
+    with ScarStore(db_path) as store:
+        if reset:
+            store.clear()
+        store.upsert_commits(commit_records)
+        store.upsert_invariants(invariant_records)
+        stats = store.get_stats(top_files_limit=5)
+
+    anchored_count = sum(1 for inv in result.invariants if inv.symbol_id)
+    summary_lines = [
+        f"[bold]Repository:[/bold] {result.repo_root}",
+        f"[bold]Database:[/bold]   {db_path}",
+        f"[bold]Commits:[/bold]    {len(result.commits)} scanned ({stats.commit_count} stored)",
+        (
+            f"[bold]Invariants:[/bold] {len(result.invariants)} extracted "
+            f"({anchored_count} AST-anchored; {stats.invariant_count} stored across {stats.file_count} files)"
+        ),
+    ]
+    console.print(Panel("\n".join(summary_lines), title="scarfile scan", border_style="green"))
+
+    if not result.commits:
+        console.print("[dim]Repository has no commits yet.[/dim]")
+        return
+
+    if stats.signal_counts:
+        signal_table = Table(title="Detected Signals", show_header=True, header_style="bold")
+        signal_table.add_column("Signal")
+        signal_table.add_column("Count", justify="right")
+        for signal_type, count in stats.signal_counts.items():
+            signal_table.add_row(_format_signal(signal_type), str(count))
+        console.print(signal_table)
+
+    if stats.top_files:
+        files_table = Table(title="Most Fragile Files", show_header=True, header_style="bold")
+        files_table.add_column("File")
+        files_table.add_column("Invariants", justify="right")
+        for file_path, count in stats.top_files:
+            files_table.add_row(file_path, str(count))
+        console.print(files_table)
+
+
+@app.command()
+def pin(
+    target: Annotated[
+        str,
+        typer.Argument(help="Target to pin: `<file>` or `<file>::<symbol>`."),
+    ],
+    rule: Annotated[
+        str,
+        typer.Argument(help="Human-authored invariant rule to enforce on edits."),
+    ],
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", "-r", help="Path to the git repository."),
+    ] = Path("."),
+) -> None:
+    """Pin a human-authored invariant rule to a file or AST symbol in `.scarfile/rules.json`."""
+    try:
+        repo_root = resolve_repo_root(repo)
+    except GitMinerError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    cleaned_rule = rule.strip()
+    if not cleaned_rule:
+        err_console.print("[bold red]Error:[/bold red] Rule text must not be empty.")
+        raise typer.Exit(code=1)
+
+    if "::" in target:
+        raw_file, raw_symbol = target.split("::", 1)
+        file_path = _resolve_target_file(raw_file, repo_root)
+        symbol_part = raw_symbol.strip()
+        if not file_path or not symbol_part:
+            err_console.print(
+                "[bold red]Error:[/bold red] Invalid target. Use `<file>` or `<file>::<symbol>`."
+            )
+            raise typer.Exit(code=1)
+        symbol_id = f"{file_path}::{symbol_part}"
+    else:
+        file_path = _resolve_target_file(target, repo_root)
+        if not file_path:
+            err_console.print("[bold red]Error:[/bold red] Target file path must not be empty.")
+            raise typer.Exit(code=1)
+        symbol_id = ""
+
+    rules_path = repo_root / DEFAULT_RULES_RELATIVE_PATH
+    saved = RuleStore(rules_path).add_rule(
+        file_path=file_path,
+        symbol_id=symbol_id,
+        rule=cleaned_rule,
+    )
+
+    display_target = saved.symbol_id or saved.file_path
+    lines = [
+        f"[bold]ID:[/bold]     {saved.id}",
+        f"[bold]Target:[/bold] {display_target}",
+        f"[bold]Rule:[/bold]   {saved.rule}",
+        f"[bold]File:[/bold]   {rules_path}",
+    ]
+    console.print(Panel("\n".join(lines), title="scarfile pin", border_style="cyan"))
+
+
+@app.command()
+def check(
+    staged: Annotated[
+        bool,
+        typer.Option(
+            "--staged",
+            help="Check staged changes (`git diff --cached`) instead of unstaged changes.",
+        ),
+    ] = False,
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", "-r", help="Path to the git repository."),
+    ] = Path("."),
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Exit with a non-zero status code when warnings are found.",
+        ),
+    ] = False,
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            "-d",
+            help="SQLite database path (defaults to <repo>/.scarfile/scarfile.db).",
+        ),
+    ] = None,
+) -> None:
+    """Check current git diff against mined invariants and pinned rules."""
+    try:
+        result = check_repository(repo, staged=staged, db_path=db)
+    except GitMinerError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    scope_label = "staged diff" if staged else "working-tree diff"
+    if not result.targets:
+        console.print(f"[green]No modified files in {scope_label}.[/green]")
+        return
+
+    if not result.has_warnings:
+        console.print(
+            f"[green]No scar warnings found[/green] across {len(result.targets)} modified file(s)."
+        )
+        return
+
+    pinned_count = sum(1 for w in result.warnings if w.kind == "pinned_rule")
+    inv_count = len(result.warnings) - pinned_count
+
+    header_lines = [
+        f"[bold]Repository:[/bold] {result.repo_root}",
+        f"[bold]Scope:[/bold]      {scope_label} ({len(result.targets)} modified file(s))",
+        (
+            f"[bold]Warnings:[/bold]   {len(result.warnings)} total "
+            f"({pinned_count} pinned rule(s), {inv_count} mined invariant(s))"
+        ),
+    ]
+    console.print(
+        Panel(
+            "\n".join(header_lines),
+            title="scarfile check",
+            border_style="red" if strict else "yellow",
+        )
+    )
+
+    table = Table(
+        title="Matched Scars & Pinned Rules",
+        show_header=True,
+        header_style="bold",
+        show_lines=True,
+    )
+    table.add_column("Source", no_wrap=True)
+    table.add_column("Conf.", justify="right", no_wrap=True)
+    table.add_column("Target", style="magenta", overflow="fold")
+    table.add_column("Ref", style="dim", no_wrap=True)
+    table.add_column("Warning")
+
+    for warning in result.warnings:
+        target_label = warning.symbol_id or warning.file_path
+        ref = warning.rule_id if warning.kind == "pinned_rule" else warning.commit_hash[:8]
+        table.add_row(
+            _format_signal(warning.signal_type),
+            f"{warning.confidence:.0%}",
+            target_label,
+            ref or "-",
+            warning.message,
+        )
+
+    console.print(table)
+
+    if strict:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def explain(
+    file: Annotated[
+        str,
+        typer.Argument(help="File path (or `<file>::<symbol>`) to explain."),
+    ],
+    symbol: Annotated[
+        str | None,
+        typer.Argument(help="Optional symbol name, qualname, or symbol_id to filter by."),
+    ] = None,
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", "-r", help="Path to the git repository."),
+    ] = Path("."),
+    db: Annotated[
+        Path | None,
+        typer.Option(
+            "--db",
+            "-d",
+            help="SQLite database path (defaults to <repo>/.scarfile/scarfile.db).",
+        ),
+    ] = None,
+    signal: Annotated[
+        str | None,
+        typer.Option("--signal", "-s", help="Filter invariants by signal type."),
+    ] = None,
+    query: Annotated[
+        str | None,
+        typer.Option("--query", "-q", help="Filter invariants with an FTS5 search query."),
+    ] = None,
+) -> None:
+    """Display mined fragility invariants and pinned rules for a file or symbol."""
+    repo_root: Path | None = None
+    try:
+        repo_root = resolve_repo_root(repo)
+    except GitMinerError as exc:
+        if db is None:
+            err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    if db is not None:
+        db_path = db.expanduser().resolve()
+    else:
+        assert repo_root is not None
+        db_path = repo_root / DEFAULT_DB_RELATIVE_PATH
+
+    rules_path = repo_root / DEFAULT_RULES_RELATIVE_PATH if repo_root is not None else None
+    has_rules_file = rules_path is not None and rules_path.exists()
+
+    if not db_path.exists() and not has_rules_file:
+        err_console.print(
+            f"[bold red]Database not found:[/bold red] {db_path}\n"
+            "Run [bold]scarfile scan[/bold] first to index git history."
+        )
+        raise typer.Exit(code=1)
+
+    raw_file = file
+    symbol_filter = symbol
+    if "::" in file and symbol_filter is None:
+        raw_file, symbol_filter = file.split("::", 1)
+
+    target_file = _resolve_target_file(raw_file, repo_root)
+    display_target = f"{target_file}::{symbol_filter}" if symbol_filter else target_file
+
+    details = []
+    if db_path.exists():
+        with ScarStore(db_path) as store:
+            if query:
+                details = store.search_invariants(
+                    query,
+                    file_path=target_file,
+                    signal_type=signal,
+                    symbol=symbol_filter,
+                )
+            else:
+                details = store.get_invariants_for_file(
+                    target_file,
+                    signal_type=signal,
+                    symbol=symbol_filter,
+                )
+
+    pinned_rules = []
+    if has_rules_file and rules_path is not None and (signal is None or signal == "pinned"):
+        pinned_rules = RuleStore(rules_path).get_rules_for_file(
+            target_file,
+            symbol=symbol_filter,
+        )
+        if query:
+            q_lower = query.lower()
+            pinned_rules = [
+                r
+                for r in pinned_rules
+                if q_lower in r.rule.lower()
+                or q_lower in r.symbol_id.lower()
+                or q_lower in r.file_path.lower()
+            ]
+
+    if not details and not pinned_rules:
+        console.print(f"[green]No scars recorded for[/green] [bold]{display_target}[/bold].")
+        return
+
+    if pinned_rules:
+        rules_table = Table(
+            title=f"Pinned Rules for {display_target} ({len(pinned_rules)})",
+            show_header=True,
+            header_style="bold",
+            show_lines=True,
+        )
+        rules_table.add_column("ID", style="dim", no_wrap=True)
+        rules_table.add_column("Target", style="magenta", overflow="fold")
+        rules_table.add_column("Date", style="dim", no_wrap=True)
+        rules_table.add_column("Rule")
+        for rule_item in pinned_rules:
+            short_date = rule_item.created_at[:10] if rule_item.created_at else ""
+            rules_table.add_row(
+                rule_item.id,
+                rule_item.symbol_id or rule_item.file_path,
+                short_date,
+                rule_item.rule,
+            )
+        console.print(rules_table)
+
+    if details:
+        has_symbols = any(detail.invariant.symbol_id for detail in details)
+        table = Table(
+            title=f"Scars for {display_target} ({len(details)})",
+            show_header=True,
+            header_style="bold",
+            show_lines=True,
+        )
+        table.add_column("Signal", no_wrap=True)
+        table.add_column("Conf.", justify="right", no_wrap=True)
+        table.add_column("Commit", style="dim", no_wrap=True)
+        table.add_column("Date", style="dim", no_wrap=True)
+        if has_symbols:
+            table.add_column("Symbol", style="magenta", overflow="fold")
+        table.add_column("Summary")
+
+        for detail in details:
+            inv = detail.invariant
+            short_hash = inv.commit_hash[:8]
+            short_date = detail.authored_at[:10] if detail.authored_at else ""
+            row: list[str | Text] = [
+                _format_signal(inv.signal_type),
+                f"{inv.confidence:.0%}",
+                short_hash,
+                short_date,
+            ]
+            if has_symbols:
+                row.append(inv.symbol_id or "-")
+            row.append(inv.summary)
+            table.add_row(*row)
+
+        console.print(table)
+
+
+@app.command()
+def mcp() -> None:
+    """Start the read-only stdio MCP server for coding agents."""
+    from scarfile.mcp_server import run_stdio_server
+
+    run_stdio_server()
+
+
+def main() -> None:
+    """Entry point for the `scarfile` console script."""
+    app()
+
+
+if __name__ == "__main__":
+    main()
