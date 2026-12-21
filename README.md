@@ -1,5 +1,8 @@
 # scarfile
 
+[![PyPI version](https://img.shields.io/pypi/v/scarfile)](https://pypi.org/project/scarfile/)
+[![CI](https://github.com/zorzalabs/scarfile/actions/workflows/ci.yml/badge.svg)](https://github.com/zorzalabs/scarfile/actions/workflows/ci.yml)
+
 ![scarfile demo](assets/demo.gif)
 
 `scarfile` mines reverts, bugfixes, race conditions, workarounds, and churn hotspots straight from your local git history, anchors them to Tree-sitter AST symbols so warnings survive line shifts and refactors, and surfaces them via CLI, pre-commit, and a read-only stdio MCP server.
@@ -10,8 +13,18 @@
 
 Requires Python 3.12+ and `git`.
 
+Try it immediately with `uvx` (no install required):
+
 ```bash
-uv tool install git+https://github.com/zorzalabs/scarfile
+uvx scarfile scan
+```
+
+Or install globally:
+
+```bash
+uv tool install scarfile
+# or
+pip install scarfile
 ```
 
 ## Quickstart
@@ -56,13 +69,13 @@ repos:
 ### Claude Code
 
 ```bash
-claude mcp add scarfile -- scarfile mcp
+claude mcp add scarfile -- uvx scarfile mcp
 ```
 
 ### Antigravity CLI
 
 ```bash
-agy mcp add scarfile scarfile mcp
+agy mcp add scarfile uvx scarfile mcp
 ```
 
 ### Generic `mcpServers` JSON
@@ -71,8 +84,8 @@ agy mcp add scarfile scarfile mcp
 {
   "mcpServers": {
     "scarfile": {
-      "command": "scarfile",
-      "args": ["mcp"]
+      "command": "uvx",
+      "args": ["scarfile", "mcp"]
     }
   }
 }
