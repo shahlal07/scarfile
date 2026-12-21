@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -368,6 +370,37 @@ def test_mcp_cli_stdout_hygiene_emits_only_valid_jsonrpc_frames() -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    line_queue: queue.Queue[str | None] = queue.Queue()
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                line_queue.put(line)
+        finally:
+            line_queue.put(None)
+
+    reader = threading.Thread(target=_read_stdout, daemon=True)
+    reader.start()
+
+    stdout_lines: list[str] = []
+
+    def _next_stdout_line(label: str, timeout: float = 10.0) -> str:
+        try:
+            line = line_queue.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise AssertionError(
+                f"Timed out waiting for {label} line from scarfile mcp stdout"
+            ) from exc
+        assert line is not None, (
+            f"Unexpected EOF on stdout while waiting for {label} line"
+        )
+        stdout_lines.append(line)
+        return line
 
     init_req = {
         "jsonrpc": "2.0",
@@ -390,37 +423,79 @@ def test_mcp_cli_stdout_hygiene_emits_only_valid_jsonrpc_frames() -> None:
         "params": {},
     }
 
-    payload = (
-        json.dumps(init_req)
-        + "\n"
-        + json.dumps(initialized_notif)
-        + "\n"
-        + json.dumps(list_tools_req)
-        + "\n"
-    )
-    stdout_data, stderr_data = proc.communicate(input=payload, timeout=15)
+    try:
+        # 1. Write initialize request and flush stdin.
+        proc.stdin.write(json.dumps(init_req) + "\n")
+        proc.stdin.flush()
 
+        # 2. Read initialize response line with timeout and assert valid JSON-RPC (id == 1).
+        init_line = _next_stdout_line("initialize response")
+        init_frame = json.loads(init_line)
+        assert isinstance(init_frame, dict), f"Non-object JSON line on stdout: {init_line!r}"
+        assert init_frame.get("jsonrpc") == "2.0", (
+            f"Non-JSON-RPC frame on stdout: {init_line!r}"
+        )
+        assert init_frame.get("id") == 1, f"Expected id=1 in initialize response: {init_frame!r}"
+
+        # 3. Write initialized notification and tools/list request, then flush stdin.
+        proc.stdin.write(json.dumps(initialized_notif) + "\n")
+        proc.stdin.write(json.dumps(list_tools_req) + "\n")
+        proc.stdin.flush()
+
+        # 4. Read tools/list response line and assert valid JSON-RPC (id == 2) with all 3 tools.
+        tools_line = _next_stdout_line("tools/list response")
+        tools_frame = json.loads(tools_line)
+        assert isinstance(tools_frame, dict), f"Non-object JSON line on stdout: {tools_line!r}"
+        assert tools_frame.get("jsonrpc") == "2.0", (
+            f"Non-JSON-RPC frame on stdout: {tools_line!r}"
+        )
+        assert tools_frame.get("id") == 2, f"Expected id=2 in tools/list response: {tools_frame!r}"
+        returned_tool_names = {
+            tool["name"] for tool in tools_frame["result"]["tools"]
+        }
+        assert returned_tool_names == {
+            "check_symbol_invariants",
+            "check_diff_risk",
+            "search_repo_scars",
+        }
+
+        # 5. Close stdin, wait for exit, and drain any remaining stdout.
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        reader.join(timeout=5)
+        while True:
+            try:
+                remaining = line_queue.get_nowait()
+            except queue.Empty:
+                break
+            if remaining is None:
+                break
+            stdout_lines.append(remaining)
+
+        stderr_data = proc.stderr.read()
+    finally:
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        reader.join(timeout=5)
+        if not proc.stdout.closed:
+            proc.stdout.close()
+        if not proc.stderr.closed:
+            proc.stderr.close()
+
+    stdout_data = "".join(stdout_lines)
     assert proc.returncode == 0, f"scarfile mcp exited with {proc.returncode}; stderr={stderr_data}"
     assert "\x1b[" not in stdout_data, f"ANSI escape codes leaked to stdout: {stdout_data!r}"
 
     non_empty_lines = [line for line in stdout_data.splitlines() if line.strip()]
     assert len(non_empty_lines) >= 2, f"Expected JSON-RPC responses on stdout, got: {stdout_data!r}"
-
-    parsed_frames: list[dict[str, Any]] = []
     for line in non_empty_lines:
         frame = json.loads(line)
         assert isinstance(frame, dict), f"Non-object JSON line on stdout: {line!r}"
         assert frame.get("jsonrpc") == "2.0", f"Non-JSON-RPC frame on stdout: {line!r}"
-        parsed_frames.append(frame)
-
-    responses_by_id = {f["id"]: f for f in parsed_frames if "id" in f}
-    assert 1 in responses_by_id
-    assert 2 in responses_by_id
-    returned_tool_names = {
-        tool["name"] for tool in responses_by_id[2]["result"]["tools"]
-    }
-    assert returned_tool_names == {
-        "check_symbol_invariants",
-        "check_diff_risk",
-        "search_repo_scars",
-    }
