@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+import tree_sitter_go
 import tree_sitter_python
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser
 
-from scarfile.languages import python, typescript
+from scarfile.languages import go, python, typescript
 from scarfile.symbols import SymbolInfo
 
 
@@ -44,6 +45,12 @@ LANGUAGES: tuple[LanguageSpec, ...] = (
         extensions=frozenset({".tsx", ".js", ".jsx", ".mjs", ".cjs"}),
         grammar=tree_sitter_typescript.language_tsx,
         collect_symbols=typescript.collect_symbols,
+    ),
+    LanguageSpec(
+        key="go",
+        extensions=frozenset({".go"}),
+        grammar=tree_sitter_go.language,
+        collect_symbols=go.collect_symbols,
     ),
 )
 

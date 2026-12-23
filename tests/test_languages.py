@@ -80,3 +80,21 @@ def test_every_grammar_loads_with_the_installed_tree_sitter(spec: LanguageSpec) 
     root = parser_for(spec).parse(b"").root_node
     assert not root.has_error
     assert spec.collect_symbols(root, "empty") == []
+
+
+def test_go_functions() -> None:
+    source = """\
+package main
+
+func main() {
+	run()
+}
+
+func Map[T any](items []T) []T {
+	return items
+}
+"""
+    assert _spans(source, "main.go") == {
+        "main": ("function", 3, 5),
+        "Map": ("function", 7, 9),
+    }
