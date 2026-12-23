@@ -5,29 +5,15 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
 
-import tree_sitter_python
-import tree_sitter_typescript
-from tree_sitter import Language, Parser
-
-from scarfile.languages import python, typescript
+from scarfile.languages import language_for_file, parser_for
 from scarfile.symbols import SymbolInfo
-
-SUPPORTED_PYTHON_EXTENSIONS: frozenset[str] = frozenset({".py"})
-SUPPORTED_TS_EXTENSIONS: frozenset[str] = frozenset({".ts", ".mts", ".cts"})
-SUPPORTED_TSX_EXTENSIONS: frozenset[str] = frozenset(
-    {".tsx", ".js", ".jsx", ".mjs", ".cjs"}
-)
-SUPPORTED_EXTENSIONS: frozenset[str] = (
-    SUPPORTED_PYTHON_EXTENSIONS | SUPPORTED_TS_EXTENSIONS | SUPPORTED_TSX_EXTENSIONS
-)
 
 _HUNK_HEADER_RE = re.compile(
     r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@"
 )
 _DIFF_GIT_HEADER_RE = re.compile(r'^diff --git (?:"?a/(.+?)"?|a/(\S+)) (?:"?b/(.+?)"?|b/(\S+))$')
+
 
 @dataclass(frozen=True)
 class DiffHunkRange:
@@ -44,29 +30,6 @@ def _normalize_path(file_path: str) -> str:
     return normalized.lstrip("/")
 
 
-def language_for_file(file_path: str) -> str | None:
-    """Return the grammar key ('python', 'typescript', 'tsx') for a file path, or None."""
-    suffix = Path(file_path).suffix.lower()
-    if suffix in SUPPORTED_PYTHON_EXTENSIONS:
-        return "python"
-    if suffix in SUPPORTED_TS_EXTENSIONS:
-        return "typescript"
-    if suffix in SUPPORTED_TSX_EXTENSIONS:
-        return "tsx"
-    return None
-
-
-@lru_cache(maxsize=4)
-def _get_language(lang_key: str) -> Language:
-    if lang_key == "python":
-        return Language(tree_sitter_python.language())
-    if lang_key == "typescript":
-        return Language(tree_sitter_typescript.language_typescript())
-    if lang_key == "tsx":
-        return Language(tree_sitter_typescript.language_tsx())
-    raise ValueError(f"Unsupported language key: {lang_key}")
-
-
 def extract_symbols(source: str, file_path: str) -> list[SymbolInfo]:
     """Extract top-level and nested symbols from source code using Tree-sitter.
 
@@ -74,19 +37,16 @@ def extract_symbols(source: str, file_path: str) -> list[SymbolInfo]:
     files with syntax errors (allowing callers to fall back to file-level anchoring).
     """
     norm_path = _normalize_path(file_path)
-    lang_key = language_for_file(norm_path)
-    if lang_key is None or not source or not source.strip():
+    language = language_for_file(norm_path)
+    if language is None or not source or not source.strip():
         return []
 
-    parser = Parser(_get_language(lang_key))
-    tree = parser.parse(source.encode("utf-8", errors="replace"))
+    tree = parser_for(language).parse(source.encode("utf-8", errors="replace"))
     root = tree.root_node
     if root.has_error:
         return []
 
-    if lang_key == "python":
-        return python.collect_symbols(root, norm_path)
-    return typescript.collect_symbols(root, norm_path)
+    return language.collect_symbols(root, norm_path)
 
 
 def _merge_line_numbers(lines: Sequence[int]) -> list[DiffHunkRange]:
