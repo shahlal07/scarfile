@@ -21,6 +21,11 @@ def _walk(
         )
         return
 
+    if node.type in ("type_spec", "type_alias"):
+        name = node_text(node.child_by_field_name("name"))
+        out.append(make_symbol(node, file_path=file_path, name=name, scope=scope, kind="type"))
+        return
+
     for child in node.named_children:
         _walk(child, file_path=file_path, scope=scope, out=out)
 

@@ -98,3 +98,26 @@ func Map[T any](items []T) []T {
         "main": ("function", 3, 5),
         "Map": ("function", 7, 9),
     }
+
+
+def test_go_types_including_groups_and_aliases() -> None:
+    source = """\
+package main
+
+type Server struct {
+	addr string
+}
+
+type (
+	ID    int
+	Names = []string
+)
+
+type Stack[T any] struct{ items []T }
+"""
+    assert _spans(source, "main.go") == {
+        "Server": ("type", 3, 5),
+        "ID": ("type", 8, 8),
+        "Names": ("type", 9, 9),
+        "Stack": ("type", 12, 12),
+    }
