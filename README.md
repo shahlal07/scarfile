@@ -163,6 +163,10 @@ Any other file extension—or any file with syntax errors—automatically falls 
   ```
 - `.scarfile/rules.json` — human-authored rules created by `scarfile pin`. Commit this file to git so your team and coding agents share the same pinned invariants.
 
+## Contributing
+
+Want to help? [CONTRIBUTING.md](https://github.com/zorzalabs/scarfile/blob/main/CONTRIBUTING.md) covers the setup, the tests and how to claim an issue.
+
 ## License
 
 [MIT](https://github.com/zorzalabs/scarfile/blob/main/LICENSE)
