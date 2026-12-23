@@ -12,6 +12,7 @@ import tree_sitter_python
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser
 
+from scarfile.languages import python
 from scarfile.symbols import SymbolInfo, make_symbol, node_text
 
 SUPPORTED_PYTHON_EXTENSIONS: frozenset[str] = frozenset({".py"})
@@ -70,103 +71,6 @@ def _get_language(lang_key: str) -> Language:
     if lang_key == "tsx":
         return Language(tree_sitter_typescript.language_tsx())
     raise ValueError(f"Unsupported language key: {lang_key}")
-
-
-def _walk_python(
-    node: Node,
-    *,
-    file_path: str,
-    scope: tuple[str, ...],
-    in_class: bool,
-    out: list[SymbolInfo],
-    span_override: tuple[int, int] | None = None,
-) -> None:
-    node_type = node.type
-
-    if node_type == "decorated_definition":
-        dec_span = (node.start_point.row + 1, node.end_point.row + 1)
-        definition = node.child_by_field_name("definition")
-        if definition is not None:
-            _walk_python(
-                definition,
-                file_path=file_path,
-                scope=scope,
-                in_class=in_class,
-                out=out,
-                span_override=dec_span,
-            )
-            return
-
-    if node_type == "class_definition":
-        name = node_text(node.child_by_field_name("name"))
-        if name:
-            start_line, end_line = span_override or (
-                node.start_point.row + 1,
-                node.end_point.row + 1,
-            )
-            out.append(
-                make_symbol(
-                    file_path=file_path,
-                    name=name,
-                    scope=scope,
-                    kind="class",
-                    start_line=start_line,
-                    end_line=end_line,
-                )
-            )
-            body = node.child_by_field_name("body")
-            if body is not None:
-                for child in body.children:
-                    if child.is_named:
-                        _walk_python(
-                            child,
-                            file_path=file_path,
-                            scope=(*scope, name),
-                            in_class=True,
-                            out=out,
-                        )
-            return
-
-    if node_type == "function_definition":
-        name = node_text(node.child_by_field_name("name"))
-        if name:
-            start_line, end_line = span_override or (
-                node.start_point.row + 1,
-                node.end_point.row + 1,
-            )
-            kind = "method" if in_class else "function"
-            out.append(
-                make_symbol(
-                    file_path=file_path,
-                    name=name,
-                    scope=scope,
-                    kind=kind,
-                    start_line=start_line,
-                    end_line=end_line,
-                )
-            )
-            body = node.child_by_field_name("body")
-            if body is not None:
-                for child in body.children:
-                    if child.is_named:
-                        _walk_python(
-                            child,
-                            file_path=file_path,
-                            scope=(*scope, name),
-                            in_class=False,
-                            out=out,
-                        )
-            return
-
-    for child in node.children:
-        if child.is_named:
-            _walk_python(
-                child,
-                file_path=file_path,
-                scope=scope,
-                in_class=in_class,
-                out=out,
-            )
 
 
 def _walk_typescript_children(
@@ -408,7 +312,7 @@ def extract_symbols(source: str, file_path: str) -> list[SymbolInfo]:
 
     symbols: list[SymbolInfo] = []
     if lang_key == "python":
-        _walk_python(root, file_path=norm_path, scope=(), in_class=False, out=symbols)
+        symbols = python.collect_symbols(root, norm_path)
     else:
         _walk_typescript_children(
             root,
