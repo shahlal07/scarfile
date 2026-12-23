@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from git_helpers import commit_file, init_repo
+from git_helpers import commit_file, git, init_repo
 from typer.testing import CliRunner
 
+from scarfile.checker import check_repository
 from scarfile.cli import app
 from scarfile.store import DEFAULT_DB_RELATIVE_PATH, ScarStore
 
@@ -49,4 +50,40 @@ def test_scan_anchors_a_go_fix_to_its_method(tmp_path: Path) -> None:
 
     assert [(s.invariant.symbol_id, s.invariant.commit_hash) for s in scars] == [
         ("cache/cache.go::Cache.Set", fix)
+    ]
+
+
+def _stage(repo: Path, content: str) -> None:
+    (repo / "cache/cache.go").write_text(content, encoding="utf-8")
+    git(repo, "add", "cache/cache.go")
+
+
+def test_check_warns_only_for_the_go_method_that_was_fixed(tmp_path: Path) -> None:
+    repo, fix = _go_repo(tmp_path / "go_repo")
+
+    _stage(repo, CACHE_V2.replace("return c.items[key]", "value := c.items[key]\n\treturn value"))
+    untouched = check_repository(repo, staged=True)
+    assert untouched.targets[0].touched_symbols == ("cache/cache.go::Cache.Get",)
+    assert not untouched.has_warnings
+
+    _stage(repo, CACHE_V2.replace("if c.items == nil", "if len(c.items) == 0"))
+    touched = check_repository(repo, staged=True)
+    assert [(w.symbol_id, w.commit_hash) for w in touched.warnings] == [
+        ("cache/cache.go::Cache.Set", fix)
+    ]
+
+
+def test_rule_pinned_to_a_go_type_covers_its_methods(tmp_path: Path) -> None:
+    repo, _ = _go_repo(tmp_path / "go_repo")
+    pinned = CliRunner().invoke(
+        app,
+        ["pin", "cache/cache.go::Cache", "The zero value must be usable", "--repo", str(repo)],
+    )
+    assert pinned.exit_code == 0, pinned.output
+
+    # Go methods live outside the type's own lines, so this only works through the receiver.
+    _stage(repo, CACHE_V2.replace("return c.items[key]", "value := c.items[key]\n\treturn value"))
+    warnings = check_repository(repo, staged=True).warnings
+    assert [(w.kind, w.symbol_id, w.message) for w in warnings] == [
+        ("pinned_rule", "cache/cache.go::Cache", "The zero value must be usable")
     ]
