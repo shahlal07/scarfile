@@ -261,6 +261,38 @@ def pin(
 
 
 @app.command()
+def unpin(
+    rule_id: Annotated[
+        str,
+        typer.Argument(help="ID of the pinned rule to remove."),
+    ],
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", "-r", help="Path to the git repository."),
+    ] = Path("."),
+) -> None:
+    """Remove a pinned invariant rule by ID."""
+    try:
+        repo_root = resolve_repo_root(repo)
+    except GitMinerError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    rules_path = repo_root / DEFAULT_RULES_RELATIVE_PATH
+    rule_store = RuleStore(rules_path)
+    matching_rule = next(
+        (item for item in rule_store.load() if item.id == rule_id),
+        None,
+    )
+    if matching_rule is None or not rule_store.remove_rule(rule_id):
+        err_console.print(f"[bold red]Error:[/bold red] Pinned rule '{rule_id}' not found.")
+        raise typer.Exit(code=1)
+
+    target = matching_rule.symbol_id or matching_rule.file_path
+    console.print(f"Removed pinned rule {matching_rule.id} ({target}): {matching_rule.rule}")
+
+
+@app.command()
 def check(
     staged: Annotated[
         bool,
