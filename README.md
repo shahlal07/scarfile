@@ -1,12 +1,16 @@
 # scarfile
 
+<!-- mcp-name: io.github.zorzalabs/scarfile -->
+
+**Warns you, or your coding agent, before you change code that has broken before.**
+
 [![PyPI version](https://img.shields.io/pypi/v/scarfile)](https://pypi.org/project/scarfile/)
 [![CI](https://github.com/zorzalabs/scarfile/actions/workflows/ci.yml/badge.svg)](https://github.com/zorzalabs/scarfile/actions/workflows/ci.yml)
 [![Glama MCP Server](https://glama.ai/mcp/servers/zorzalabs/scarfile/badges/score.svg)](https://glama.ai/mcp/servers/zorzalabs/scarfile)
 
-![scarfile demo](assets/demo.gif)
+![scarfile demo](https://raw.githubusercontent.com/zorzalabs/scarfile/main/assets/demo.gif)
 
-`scarfile` mines reverts, bugfixes, race conditions, workarounds, and churn hotspots straight from your local git history, anchors them to Tree-sitter AST symbols so warnings survive line shifts and refactors, and surfaces them via CLI, pre-commit, and a read-only stdio MCP server.
+`scarfile` is a command-line tool and MCP server. It mines reverts, bugfixes, race conditions, workarounds, and churn hotspots straight from your local git history, anchors them to Tree-sitter AST symbols so warnings survive line shifts and refactors, and surfaces them via CLI, pre-commit, and a read-only stdio MCP server.
 
 100% offline. No cloud services, no API keys, no telemetry.
 
@@ -47,6 +51,30 @@ scarfile pin auth/session.py::refresh_session "Hold _session_lock across token l
 scarfile check --staged --strict
 ```
 
+### Example warning
+
+Someone once dropped a lock from `refresh_session`, and the commit had to be reverted. When you stage a new change to that function, `scarfile check --staged` prints:
+
+```text
+┏━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Source         ┃ Conf. ┃ Target                           ┃ Ref          ┃ Warning                           ┃
+┡━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ pinned         │  100% │ auth/session.py::refresh_session │ 38fc51cdac8e │ Hold _session_lock across lookup  │
+│                │       │                                  │              │ and token rotation; unlocked      │
+│                │       │                                  │              │ pre-check caused prod 401s        │
+├────────────────┼───────┼──────────────────────────────────┼──────────────┼───────────────────────────────────┤
+│ revert         │   95% │ auth/session.py::refresh_session │ 0aaf232b     │ Revert "perf(auth): check session │
+│                │       │                                  │              │ map before acquiring lock in      │
+│                │       │                                  │              │ refresh_session"                  │
+├────────────────┼───────┼──────────────────────────────────┼──────────────┼───────────────────────────────────┤
+│ race_condition │   94% │ auth/session.py::refresh_session │ 4091d15c     │ fix(auth): fix race condition in  │
+│                │       │                                  │              │ refresh_session during concurrent │
+│                │       │                                  │              │ token refresh                     │
+└────────────────┴───────┴──────────────────────────────────┴──────────────┴───────────────────────────────────┘
+```
+
+`pinned` rows are rules you wrote with `scarfile pin`. The others come from git history, and `Ref` is the commit to look at. To try it yourself, run [`scripts/make_demo_repo.sh`](https://github.com/zorzalabs/scarfile/blob/main/scripts/make_demo_repo.sh), which builds this example repository in `/tmp/scarfile-demo`.
+
 ## Pre-commit
 
 Add `scarfile-check` to `.pre-commit-config.yaml` to block commits that touch fragile symbols without review:
@@ -67,10 +95,27 @@ repos:
 - `check_diff_risk` — check a unified diff against AST-anchored scars and pinned rules
 - `search_repo_scars` — full-text (FTS5) search across mined history and pinned rules
 
+Run `uvx scarfile scan` once in each repository first, so the server has an index to read.
+
 ### Claude Code
 
 ```bash
 claude mcp add scarfile -- uvx scarfile mcp
+```
+
+### Cursor
+
+Add this to `.cursor/mcp.json` in your project, or to `~/.cursor/mcp.json` for all projects:
+
+```json
+{
+  "mcpServers": {
+    "scarfile": {
+      "command": "uvx",
+      "args": ["scarfile", "mcp"]
+    }
+  }
+}
 ```
 
 ### Antigravity CLI
@@ -79,7 +124,9 @@ claude mcp add scarfile -- uvx scarfile mcp
 agy mcp add scarfile uvx scarfile mcp
 ```
 
-### Generic `mcpServers` JSON
+### Other clients
+
+Most other MCP clients take the same JSON:
 
 ```json
 {
@@ -114,4 +161,4 @@ Any other file extension—or any file with syntax errors—automatically falls 
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/zorzalabs/scarfile/blob/main/LICENSE)
