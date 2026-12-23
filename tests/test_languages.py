@@ -151,3 +151,20 @@ func (s *Stack[T]) Push(v T) {}
 func (p Pair[K, V]) Key() K { return p.k }
 """
     assert set(_spans(source, "main.go")) == {"Stack.Push", "Pair.Key"}
+
+
+def test_go_interface_methods() -> None:
+    source = """\
+package main
+
+type Store interface {
+	io.Closer
+	Get(key string) (string, error)
+	Put(key, value string) error
+}
+"""
+    assert _spans(source, "store.go") == {
+        "Store": ("type", 3, 7),
+        "Store.Get": ("method", 5, 5),
+        "Store.Put": ("method", 6, 6),
+    }

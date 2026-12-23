@@ -46,6 +46,13 @@ def _walk(
     if node.type in ("type_spec", "type_alias"):
         name = node_text(node.child_by_field_name("name"))
         out.append(make_symbol(node, file_path=file_path, name=name, scope=scope, kind="type"))
+        scope = (*scope, name)
+
+    if node.type == "method_elem":
+        name = node_text(node.child_by_field_name("name"))
+        out.append(
+            make_symbol(node, file_path=file_path, name=name, scope=scope, kind="method")
+        )
         return
 
     for child in node.named_children:
