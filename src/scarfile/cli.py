@@ -161,6 +161,8 @@ def scan(
         if reset:
             store.clear()
         store.upsert_commits(commit_records)
+        # A newer version may anchor or classify the same commit differently.
+        store.delete_invariants_for_commits(commit.commit_hash for commit in commit_records)
         store.upsert_invariants(invariant_records)
         stats = store.get_stats(top_files_limit=5)
 

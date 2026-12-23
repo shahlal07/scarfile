@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 
 from scarfile.checker import check_repository
 from scarfile.cli import app
-from scarfile.store import DEFAULT_DB_RELATIVE_PATH, ScarStore
+from scarfile.store import DEFAULT_DB_RELATIVE_PATH, InvariantRecord, ScarStore
 
 CACHE_V1 = """\
 package cache
@@ -87,3 +87,26 @@ def test_rule_pinned_to_a_go_type_covers_its_methods(tmp_path: Path) -> None:
     assert [(w.kind, w.symbol_id, w.message) for w in warnings] == [
         ("pinned_rule", "cache/cache.go::Cache", "The zero value must be usable")
     ]
+
+
+def test_scanning_again_replaces_scars_from_an_older_version(tmp_path: Path) -> None:
+    """Up to 0.1.1, a fix in a Go file was stored against the whole file."""
+    repo, fix = _go_repo(tmp_path / "go_repo")
+    old_scar = InvariantRecord(
+        file_path="cache/cache.go",
+        commit_hash=fix,
+        signal_type="bugfix",
+        confidence=0.8,
+        summary="fix: panic when Set runs on an empty cache",
+    )
+    with ScarStore(repo / DEFAULT_DB_RELATIVE_PATH) as store:
+        store.upsert_invariant(old_scar)
+        assert len(store.get_invariants_for_file("cache/cache.go")) == 2
+
+    result = CliRunner().invoke(app, ["scan", str(repo)])
+    assert result.exit_code == 0, result.output
+
+    with ScarStore(repo / DEFAULT_DB_RELATIVE_PATH) as store:
+        scars = store.get_invariants_for_file("cache/cache.go")
+        assert [s.invariant.symbol_id for s in scars] == ["cache/cache.go::Cache.Set"]
+        assert len(store.search_invariants("panic")) == 1

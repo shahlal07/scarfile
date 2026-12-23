@@ -435,6 +435,14 @@ class ScarStore:
             )
         return len(rows)
 
+    def delete_invariants_for_commits(self, commit_hashes: Iterable[str]) -> None:
+        """Remove every invariant mined from the given commits."""
+        with self._conn:
+            self._conn.executemany(
+                "DELETE FROM invariants WHERE commit_hash = ?",
+                [(commit_hash,) for commit_hash in commit_hashes],
+            )
+
     def upsert_invariant(self, invariant: InvariantRecord) -> None:
         """Insert or update a single invariant record."""
         self.upsert_invariants([invariant])
