@@ -146,6 +146,9 @@ Tree-sitter AST symbol anchoring (functions, classes, methods, and nested defini
 
 - Python: `.py`
 - TypeScript / JavaScript: `.ts`, `.tsx`, `.js`, `.jsx` (plus `.mts`, `.cts`, `.mjs`, `.cjs`)
+- Go: `.go` (on `main`, coming in 0.2.0)
+
+Go methods are named after their receiver, so a method on `*Context` is `context.go::Context.Copy`. A rule pinned to a Go type also covers its methods in the same file.
 
 Any other file extension—or any file with syntax errors—automatically falls back to file-level anchoring.
 
