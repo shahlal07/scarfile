@@ -2,6 +2,14 @@
 
 Thanks for helping out! Bug reports, fixes and new languages are all welcome.
 
+## Claim an issue
+
+Issues labeled [good first issue](https://github.com/zorzalabs/scarfile/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are a good place to start.
+
+- Comment on the issue to claim it, and start once it's assigned to you.
+- One assigned issue per person at a time. When its pull request is merged, pick the next one.
+- An assignment lapses after 7 days without activity, so someone else can take the issue. If you need more time, a short comment is enough.
+
 ## Set up
 
 You need `git` and [uv](https://docs.astral.sh/uv/getting-started/installation/). uv installs the right Python version for you.
