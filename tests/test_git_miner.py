@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
-import subprocess
 from pathlib import Path
 
 import pytest
+from git_helpers import commit_file, git, init_repo
 from typer.testing import CliRunner
 
 from scarfile.cli import app
@@ -20,87 +19,36 @@ from scarfile.store import (
 )
 
 
-def _git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
-    env = os.environ.copy()
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "Test Author",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test Author",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-    )
-    if env_extra:
-        env.update(env_extra)
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.name", "Test Author")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "commit.gpgsign", "false")
-    return path
-
-
-def _commit_file(
-    repo: Path,
-    rel_path: str,
-    content: str,
-    message: str,
-    *,
-    body: str | None = None,
-) -> str:
-    target = repo / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    _git(repo, "add", rel_path)
-    cmd = ["commit", "-m", message]
-    if body:
-        cmd.extend(["-m", body])
-    _git(repo, *cmd)
-    return _git(repo, "rev-parse", "HEAD")
-
-
 def test_mine_normal_bugfix_and_revert_commits(tmp_path: Path) -> None:
     """Verify scan accuracy across normal commits, a bugfix commit, and a revert commit."""
-    repo = _init_repo(tmp_path / "sample_repo")
+    repo = init_repo(tmp_path / "sample_repo")
 
-    normal_init = _commit_file(
+    normal_init = commit_file(
         repo,
         "src/auth.py",
         "def verify(token: str) -> bool:\n    return bool(token)\n",
         "feat: initialize auth verification module",
     )
-    normal_docs = _commit_file(
+    normal_docs = commit_file(
         repo,
         "README.md",
         "# Sample\nUses UTF-8 encoding with a prefix fixture.\n",
         "docs: document UTF-8 prefix fixture conventions",
     )
-    bugfix_hash = _commit_file(
+    bugfix_hash = commit_file(
         repo,
         "src/auth.py",
         "def verify(token: str) -> bool:\n    return bool(token and token.strip())\n",
         "fix: reject whitespace-only tokens (#42)",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         "CACHE = {}\ndef verify(token: str) -> bool:\n    return token in CACHE\n",
         "feat: add aggressive in-memory token cache",
     )
-    _git(repo, "revert", "--no-edit", "HEAD")
-    revert_hash = _git(repo, "rev-parse", "HEAD")
+    git(repo, "revert", "--no-edit", "HEAD")
+    revert_hash = git(repo, "rev-parse", "HEAD")
 
     result = mine_repository(repo)
 
@@ -132,11 +80,11 @@ def test_mine_normal_bugfix_and_revert_commits(tmp_path: Path) -> None:
 
 def test_revert_of_bugfix_classified_as_revert(tmp_path: Path) -> None:
     """Reverting a commit whose subject contains 'fix:' must classify as 'revert'."""
-    repo = _init_repo(tmp_path / "revert_fix_repo")
-    _commit_file(repo, "app.py", "x = 1\n", "feat: initial app")
-    bugfix_hash = _commit_file(repo, "app.py", "x = 2\n", "fix: retry failed writes")
-    _git(repo, "revert", "--no-edit", "HEAD")
-    revert_hash = _git(repo, "rev-parse", "HEAD")
+    repo = init_repo(tmp_path / "revert_fix_repo")
+    commit_file(repo, "app.py", "x = 1\n", "feat: initial app")
+    bugfix_hash = commit_file(repo, "app.py", "x = 2\n", "fix: retry failed writes")
+    git(repo, "revert", "--no-edit", "HEAD")
+    revert_hash = git(repo, "rev-parse", "HEAD")
 
     result = mine_repository(repo)
     inv_by_commit = {inv.commit_hash: inv for inv in result.invariants}
@@ -147,34 +95,34 @@ def test_revert_of_bugfix_classified_as_revert(tmp_path: Path) -> None:
 
 def test_high_signal_keywords_and_issue_references(tmp_path: Path) -> None:
     """Detect hotfix, race_condition, workaround, regression, and standalone issue refs."""
-    repo = _init_repo(tmp_path / "signals_repo")
-    _commit_file(repo, "service.py", "v = 0\n", "chore: scaffold service")
+    repo = init_repo(tmp_path / "signals_repo")
+    commit_file(repo, "service.py", "v = 0\n", "chore: scaffold service")
 
-    hotfix_hash = _commit_file(
+    hotfix_hash = commit_file(
         repo,
         "service.py",
         "v = 1\n",
         "hotfix: mitigate checkout outage",
     )
-    race_hash = _commit_file(
+    race_hash = commit_file(
         repo,
         "worker.py",
         "lock = True\n",
         "Resolve race condition in background worker",
     )
-    workaround_hash = _commit_file(
+    workaround_hash = commit_file(
         repo,
         "parser.py",
         "compat = True\n",
         "Add workaround for upstream parser quirk",
     )
-    regression_hash = _commit_file(
+    regression_hash = commit_file(
         repo,
         "billing.py",
         "tax = 0.2\n",
         "Prevent billing regression introduced in v2",
     )
-    issue_hash = _commit_file(
+    issue_hash = commit_file(
         repo,
         "retry.py",
         "backoff = 2\n",
@@ -193,19 +141,19 @@ def test_high_signal_keywords_and_issue_references(tmp_path: Path) -> None:
 
 def test_repeated_fix_hotspot_detection(tmp_path: Path) -> None:
     """Emit a hotspot invariant when a file accumulates repeated fix commits."""
-    repo = _init_repo(tmp_path / "hotspot_repo")
-    _commit_file(repo, "src/billing.py", "a = 0\n", "feat: add billing module")
-    _commit_file(repo, "src/utils.py", "u = 0\n", "feat: add utils module")
+    repo = init_repo(tmp_path / "hotspot_repo")
+    commit_file(repo, "src/billing.py", "a = 0\n", "feat: add billing module")
+    commit_file(repo, "src/utils.py", "u = 0\n", "feat: add utils module")
 
-    _commit_file(repo, "src/billing.py", "a = 1\n", "fix: rounding error on discounts")
-    _commit_file(repo, "src/billing.py", "a = 2\n", "hotfix: handle zero-dollar invoices")
-    latest_fix = _commit_file(
+    commit_file(repo, "src/billing.py", "a = 1\n", "fix: rounding error on discounts")
+    commit_file(repo, "src/billing.py", "a = 2\n", "hotfix: handle zero-dollar invoices")
+    latest_fix = commit_file(
         repo,
         "src/billing.py",
         "a = 3\n",
         "fix: workaround for negative tax edge case",
     )
-    _commit_file(repo, "src/utils.py", "u = 1\n", "fix: trim trailing slash")
+    commit_file(repo, "src/utils.py", "u = 1\n", "fix: trim trailing slash")
 
     result = mine_repository(repo, hotspot_threshold=3)
     hotspots = [inv for inv in result.invariants if inv.signal_type == "hotspot"]
@@ -218,7 +166,7 @@ def test_repeated_fix_hotspot_detection(tmp_path: Path) -> None:
 
 def test_empty_repo_handled_safely(tmp_path: Path) -> None:
     """Empty git repositories with zero commits must not crash."""
-    repo = _init_repo(tmp_path / "empty_repo")
+    repo = init_repo(tmp_path / "empty_repo")
 
     result = mine_repository(repo)
 
@@ -238,22 +186,22 @@ def test_non_git_directory_raises_error(tmp_path: Path) -> None:
 
 def test_renamed_file_history_tracked_to_canonical_path(tmp_path: Path) -> None:
     """Earlier fixes on a renamed file resolve cleanly to the file's current path."""
-    repo = _init_repo(tmp_path / "rename_repo")
-    _commit_file(
+    repo = init_repo(tmp_path / "rename_repo")
+    commit_file(
         repo,
         "src/old_parser.py",
         "def parse(x):\n    return x\n",
         "feat: add parser",
     )
-    bugfix_hash = _commit_file(
+    bugfix_hash = commit_file(
         repo,
         "src/old_parser.py",
         "def parse(x):\n    return x or ''\n",
         "fix: guard against None input in parser",
     )
 
-    _git(repo, "mv", "src/old_parser.py", "src/new_parser.py")
-    _git(repo, "commit", "-m", "refactor: rename parser module")
+    git(repo, "mv", "src/old_parser.py", "src/new_parser.py")
+    git(repo, "commit", "-m", "refactor: rename parser module")
 
     result = mine_repository(repo)
     bugfix_invariants = [inv for inv in result.invariants if inv.commit_hash == bugfix_hash]
@@ -265,21 +213,21 @@ def test_renamed_file_history_tracked_to_canonical_path(tmp_path: Path) -> None:
 
 def test_merge_commit_handled_safely(tmp_path: Path) -> None:
     """Merge commits with multiple parents are mined cleanly without crashing."""
-    repo = _init_repo(tmp_path / "merge_repo")
-    _commit_file(repo, "core.py", "core = 1\n", "feat: initial core")
+    repo = init_repo(tmp_path / "merge_repo")
+    commit_file(repo, "core.py", "core = 1\n", "feat: initial core")
 
-    _git(repo, "checkout", "-b", "fix-branch")
-    branch_fix = _commit_file(
+    git(repo, "checkout", "-b", "fix-branch")
+    branch_fix = commit_file(
         repo,
         "core.py",
         "core = 2\n",
         "fix: prevent crash on empty payload",
     )
 
-    _git(repo, "checkout", "main")
-    _commit_file(repo, "notes.txt", "hello\n", "docs: add notes")
-    _git(repo, "merge", "--no-ff", "fix-branch", "-m", "Merge branch 'fix-branch'")
-    merge_hash = _git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "main")
+    commit_file(repo, "notes.txt", "hello\n", "docs: add notes")
+    git(repo, "merge", "--no-ff", "fix-branch", "-m", "Merge branch 'fix-branch'")
+    merge_hash = git(repo, "rev-parse", "HEAD")
 
     result = mine_repository(repo)
     commits_by_hash = {c.commit_hash: c for c in result.commits}
@@ -360,17 +308,17 @@ def test_store_schema_idempotency_and_fts5_search(tmp_path: Path) -> None:
 
 def test_cli_scan_and_explain_end_to_end(tmp_path: Path) -> None:
     """Exercise `scarfile scan` and `scarfile explain` end-to-end against a temp repo."""
-    repo = _init_repo(tmp_path / "cli_repo")
-    _commit_file(repo, "src/app.py", "def run():\n    return 1\n", "feat: add app")
-    _commit_file(repo, "README.md", "docs\n", "docs: add readme")
-    _commit_file(
+    repo = init_repo(tmp_path / "cli_repo")
+    commit_file(repo, "src/app.py", "def run():\n    return 1\n", "feat: add app")
+    commit_file(repo, "README.md", "docs\n", "docs: add readme")
+    commit_file(
         repo,
         "src/app.py",
         "def run():\n    return 2\n",
         "fix: handle empty config gracefully (#17)",
     )
-    _commit_file(repo, "src/app.py", "def run():\n    return 3\n", "feat: experimental mode")
-    _git(repo, "revert", "--no-edit", "HEAD")
+    commit_file(repo, "src/app.py", "def run():\n    return 3\n", "feat: experimental mode")
+    git(repo, "revert", "--no-edit", "HEAD")
 
     runner = CliRunner()
 
@@ -395,7 +343,7 @@ def test_cli_scan_and_explain_end_to_end(tmp_path: Path) -> None:
     assert "No scars recorded" in explain_clean.output
 
     # Empty repo scan should succeed cleanly.
-    empty_repo = _init_repo(tmp_path / "cli_empty")
+    empty_repo = init_repo(tmp_path / "cli_empty")
     empty_scan = runner.invoke(app, ["scan", str(empty_repo)])
     assert empty_scan.exit_code == 0, empty_scan.output
     assert "no commits yet" in empty_scan.output.lower()

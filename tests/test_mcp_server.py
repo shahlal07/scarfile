@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import queue
 import subprocess
 import sys
@@ -12,51 +11,13 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from git_helpers import commit_file, git, init_repo
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from typer.testing import CliRunner
 
 from scarfile.cli import app
 from scarfile.mcp_server import SEVERITY_RANK, mcp
-
-
-def _git(repo: Path, *args: str) -> str:
-    env = os.environ.copy()
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "Test Author",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test Author",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-    )
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.name", "Test Author")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "commit.gpgsign", "false")
-    return path
-
-
-def _commit_file(repo: Path, rel_path: str, content: str, message: str) -> str:
-    target = repo / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    _git(repo, "add", rel_path)
-    _git(repo, "commit", "-m", message)
-    return _git(repo, "rev-parse", "HEAD")
 
 
 def _scarfile_cmd() -> tuple[str, list[str]]:
@@ -77,7 +38,7 @@ def _parse_tool_payload(call_result: Any) -> dict[str, Any]:
 
 def test_mcp_stdio_list_tools_and_all_three_tools_on_scanned_repo(tmp_path: Path) -> None:
     """End-to-end stdio MCP test covering tool listing and all 3 tools on a scanned repo."""
-    repo = _init_repo(tmp_path / "scanned_mcp_repo")
+    repo = init_repo(tmp_path / "scanned_mcp_repo")
 
     v1 = (
         "class AuthService:\n"
@@ -86,8 +47,8 @@ def test_mcp_stdio_list_tools_and_all_three_tools_on_scanned_repo(tmp_path: Path
         "    def logout(self, user_id: str) -> None:\n"
         "        pass\n"
     )
-    _commit_file(repo, "src/auth.py", v1, "feat: add AuthService")
-    _commit_file(
+    commit_file(repo, "src/auth.py", v1, "feat: add AuthService")
+    commit_file(
         repo,
         "src/utils.py",
         "def format_user(name: str) -> str:\n    return name.strip()\n",
@@ -98,13 +59,13 @@ def test_mcp_stdio_list_tools_and_all_three_tools_on_scanned_repo(tmp_path: Path
         "return bool(token)",
         "return bool(token and token.strip())",
     )
-    _commit_file(repo, "src/auth.py", v2, "fix: reject whitespace bearer tokens (#101)")
+    commit_file(repo, "src/auth.py", v2, "fix: reject whitespace bearer tokens (#101)")
 
     v3 = v2.replace(
         "return bool(token and token.strip())",
         "return bool(token and token.strip() and len(token) >= 8)",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         v3,
@@ -115,7 +76,7 @@ def test_mcp_stdio_list_tools_and_all_three_tools_on_scanned_repo(tmp_path: Path
         "        pass",
         "        if not user_id:\n            return",
     )
-    _commit_file(repo, "src/auth.py", v4, "fix: guard empty user_id in logout (#103)")
+    commit_file(repo, "src/auth.py", v4, "fix: guard empty user_id in logout (#103)")
 
     runner = CliRunner()
     scan_res = runner.invoke(app, ["scan", str(repo)])
@@ -139,14 +100,14 @@ def test_mcp_stdio_list_tools_and_all_three_tools_on_scanned_repo(tmp_path: Path
         "return bool(token)",
     )
     (repo / "src/auth.py").write_text(edited_verify, encoding="utf-8")
-    risky_diff = _git(repo, "diff", "--no-color", "--unified=3", "src/auth.py")
+    risky_diff = git(repo, "diff", "--no-color", "--unified=3", "src/auth.py")
 
     # Generate a clean diff touching an unscarred file/symbol.
     (repo / "src/utils.py").write_text(
         "def format_user(name: str) -> str:\n    return name.strip().lower()\n",
         encoding="utf-8",
     )
-    clean_diff = _git(repo, "diff", "--no-color", "--unified=3", "src/utils.py")
+    clean_diff = git(repo, "diff", "--no-color", "--unified=3", "src/utils.py")
 
     cmd, args = _scarfile_cmd()
 
@@ -267,8 +228,8 @@ def test_mcp_graceful_handling_for_unscanned_repo_and_missing_scarfile_dir(
     tmp_path: Path,
 ) -> None:
     """All tools degrade gracefully on unscanned repos, rules-only repos, and non-git dirs."""
-    unscanned_repo = _init_repo(tmp_path / "unscanned_repo")
-    _commit_file(
+    unscanned_repo = init_repo(tmp_path / "unscanned_repo")
+    commit_file(
         unscanned_repo,
         "src/app.py",
         "def run() -> int:\n    return 1\n",
@@ -278,7 +239,7 @@ def test_mcp_graceful_handling_for_unscanned_repo_and_missing_scarfile_dir(
         "def run() -> int:\n    return 2\n",
         encoding="utf-8",
     )
-    sample_diff = _git(unscanned_repo, "diff", "--no-color", "--unified=0")
+    sample_diff = git(unscanned_repo, "diff", "--no-color", "--unified=0")
 
     async def _run_checks() -> None:
         # 1. Unscanned git repo with NO `.scarfile/` directory at all.

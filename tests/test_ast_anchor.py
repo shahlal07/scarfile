@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
 from pathlib import Path
 
+from git_helpers import commit_file, git, init_repo
 from typer.testing import CliRunner
 
 from scarfile.ast_anchor import (
@@ -18,45 +17,6 @@ from scarfile.ast_anchor import (
 from scarfile.cli import app
 from scarfile.git_miner import mine_repository
 from scarfile.store import DEFAULT_DB_RELATIVE_PATH, ScarStore
-
-
-def _git(repo: Path, *args: str) -> str:
-    env = os.environ.copy()
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "Test Author",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test Author",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-    )
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.name", "Test Author")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "commit.gpgsign", "false")
-    return path
-
-
-def _commit_file(repo: Path, rel_path: str, content: str, message: str) -> str:
-    target = repo / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    _git(repo, "add", rel_path)
-    _git(repo, "commit", "-m", message)
-    return _git(repo, "rev-parse", "HEAD")
 
 
 def test_extract_python_top_level_and_nested_symbols() -> None:
@@ -244,9 +204,9 @@ diff --git a/mod.py b/mod.py
 
 def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None:
     """End-to-end `scarfile scan` anchors Python/TS/renamed commits and skips noisy commits."""
-    repo = _init_repo(tmp_path / "ast_scan_repo")
+    repo = init_repo(tmp_path / "ast_scan_repo")
 
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -258,7 +218,7 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
         ),
         "feat: add AuthService",
     )
-    _commit_file(
+    commit_file(
         repo,
         "web/cart.ts",
         (
@@ -270,10 +230,10 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
         ),
         "feat: add Cart class",
     )
-    _commit_file(repo, "config.yaml", "timeout: 5\n", "chore: add config")
+    commit_file(repo, "config.yaml", "timeout: 5\n", "chore: add config")
 
     # Bugfix in Python method AuthService.verify
-    py_fix = _commit_file(
+    py_fix = commit_file(
         repo,
         "src/auth.py",
         (
@@ -287,7 +247,7 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
     )
 
     # Bugfix in TypeScript method Cart.applyDiscount
-    ts_fix = _commit_file(
+    ts_fix = commit_file(
         repo,
         "web/cart.ts",
         (
@@ -301,7 +261,7 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
     )
 
     # Bugfix on unsupported file extension -> should fall back to file-level (symbol_id == "")
-    yaml_fix = _commit_file(
+    yaml_fix = commit_file(
         repo,
         "config.yaml",
         "timeout: 30\n",
@@ -309,11 +269,11 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
     )
 
     # Rename web/cart.ts -> web/billing_cart.ts after the bugfix
-    _git(repo, "mv", "web/cart.ts", "web/billing_cart.ts")
-    _git(repo, "commit", "-m", "refactor: rename cart module")
+    git(repo, "mv", "web/cart.ts", "web/billing_cart.ts")
+    git(repo, "commit", "-m", "refactor: rename cart module")
 
     # Noise commits that MUST NOT create invariants
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -326,7 +286,7 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
         ),
         "fix: typo in AuthService docstring",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -339,7 +299,7 @@ def test_scan_populates_ast_symbol_ids_and_filters_noise(tmp_path: Path) -> None
         ),
         "style: fix ruff formatting in auth.py",
     )
-    _commit_file(
+    commit_file(
         repo,
         "README.md",
         "# Docs\nFixed broken link.\n",

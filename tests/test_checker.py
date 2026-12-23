@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 from pathlib import Path
 
+from git_helpers import commit_file, git, init_repo
 from typer.testing import CliRunner
 
 from scarfile.checker import check_repository
@@ -14,50 +13,11 @@ from scarfile.cli import app
 from scarfile.store import DEFAULT_RULES_RELATIVE_PATH
 
 
-def _git(repo: Path, *args: str) -> str:
-    env = os.environ.copy()
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "Test Author",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test Author",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-    )
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.name", "Test Author")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "commit.gpgsign", "false")
-    return path
-
-
-def _commit_file(repo: Path, rel_path: str, content: str, message: str) -> str:
-    target = repo / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    _git(repo, "add", rel_path)
-    _git(repo, "commit", "-m", message)
-    return _git(repo, "rev-parse", "HEAD")
-
-
 def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
     """Moving a function down 20+ lines still matches its AST-anchored invariant."""
-    repo = _init_repo(tmp_path / "line_shift_repo")
+    repo = init_repo(tmp_path / "line_shift_repo")
 
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -66,7 +26,7 @@ def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
         ),
         "feat: add verify_token",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -76,7 +36,7 @@ def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
         "fix: reject blank bearer tokens (#42)",
     )
 
-    _commit_file(
+    commit_file(
         repo,
         "src/pricing.ts",
         (
@@ -88,7 +48,7 @@ def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
         ),
         "feat: add Pricer",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/pricing.ts",
         (
@@ -114,7 +74,7 @@ def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
         + "def verify_token(token: str) -> bool:\n"
         + "    return bool(token and token.strip())\n"
     )
-    _commit_file(repo, "src/auth.py", shifted_py, "refactor: add helper functions above verify")
+    commit_file(repo, "src/auth.py", shifted_py, "refactor: add helper functions above verify")
 
     ts_padding = "".join(f"export function pad{i}(): number {{ return {i}; }}\n" for i in range(22))
     shifted_ts = (
@@ -125,7 +85,7 @@ def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
         + "  }\n"
         + "}\n"
     )
-    _commit_file(repo, "src/pricing.ts", shifted_ts, "refactor: add TS helpers above Pricer")
+    commit_file(repo, "src/pricing.ts", shifted_ts, "refactor: add TS helpers above Pricer")
 
     # 1. Editing an UNRELATED helper function must NOT trigger verify_token's scar.
     unrelated_edit = shifted_py.replace("return 0", "return 999")
@@ -160,9 +120,9 @@ def test_line_shift_resilience_python_and_typescript(tmp_path: Path) -> None:
 
 def test_pin_and_explain_symbol_filtering(tmp_path: Path) -> None:
     """`scarfile pin` writes `.scarfile/rules.json` and `explain` shows both scars and rules."""
-    repo = _init_repo(tmp_path / "pin_explain_repo")
+    repo = init_repo(tmp_path / "pin_explain_repo")
 
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -174,7 +134,7 @@ def test_pin_and_explain_symbol_filtering(tmp_path: Path) -> None:
         ),
         "feat: add AuthService",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -186,7 +146,7 @@ def test_pin_and_explain_symbol_filtering(tmp_path: Path) -> None:
         ),
         "fix: reject whitespace tokens in verify (#15)",
     )
-    _commit_file(
+    commit_file(
         repo,
         "src/auth.py",
         (
@@ -283,7 +243,7 @@ def test_pin_and_explain_symbol_filtering(tmp_path: Path) -> None:
 
 def test_check_staged_and_strict_exit_codes(tmp_path: Path) -> None:
     """Verify `scarfile check --staged` and `--strict` exit codes and staged blob accuracy."""
-    repo = _init_repo(tmp_path / "check_staged_repo")
+    repo = init_repo(tmp_path / "check_staged_repo")
 
     initial_code = (
         "class PaymentService:\n"
@@ -292,13 +252,13 @@ def test_check_staged_and_strict_exit_codes(tmp_path: Path) -> None:
         "    def format_receipt(self, amount: int) -> str:\n"
         "        return str(amount)\n"
     )
-    _commit_file(repo, "src/pay.py", initial_code, "feat: add PaymentService")
+    commit_file(repo, "src/pay.py", initial_code, "feat: add PaymentService")
 
     fixed_code = initial_code.replace(
         "return amount",
         "return max(0, amount)",
     )
-    _commit_file(repo, "src/pay.py", fixed_code, "fix: prevent negative charge (#88)")
+    commit_file(repo, "src/pay.py", fixed_code, "fix: prevent negative charge (#88)")
 
     runner = CliRunner()
     assert runner.invoke(app, ["scan", str(repo)]).exit_code == 0
@@ -340,7 +300,7 @@ def test_check_staged_and_strict_exit_codes(tmp_path: Path) -> None:
     # 3. Stage the edit to `charge`:
     #    - `check --staged` (non-strict) prints warnings and exits 0.
     #    - `check --staged --strict` prints warnings and exits 1 (pre-commit hook behavior).
-    _git(repo, "add", "src/pay.py")
+    git(repo, "add", "src/pay.py")
 
     staged_non_strict = runner.invoke(app, ["check", "--staged", "--repo", str(repo)])
     assert staged_non_strict.exit_code == 0, staged_non_strict.output
@@ -354,10 +314,10 @@ def test_check_staged_and_strict_exit_codes(tmp_path: Path) -> None:
 
     # 4. Reset, stage ONLY a clean edit to `format_receipt`, then make an UNSTAGED edit
     #    to `charge` on disk. `--staged --strict` must inspect the staged blob and exit 0!
-    _git(repo, "reset", "--hard", "HEAD")
+    git(repo, "reset", "--hard", "HEAD")
     edited_receipt = fixed_code.replace("return str(amount)", 'return f"${amount}"')
     (repo / "src/pay.py").write_text(edited_receipt, encoding="utf-8")
-    _git(repo, "add", "src/pay.py")
+    git(repo, "add", "src/pay.py")
 
     # Now dirty `charge` in working tree only (unstaged).
     dirty_both = edited_receipt.replace("return max(0, amount)", "return amount")
@@ -369,8 +329,8 @@ def test_check_staged_and_strict_exit_codes(tmp_path: Path) -> None:
 
 def test_check_works_with_pinned_rules_without_sqlite_db(tmp_path: Path) -> None:
     """`scarfile check` still enforces `.scarfile/rules.json` even before `scarfile scan`."""
-    repo = _init_repo(tmp_path / "rules_only_repo")
-    _commit_file(
+    repo = init_repo(tmp_path / "rules_only_repo")
+    commit_file(
         repo,
         "src/db.py",
         "class Repo:\n    def delete_all(self) -> None:\n        pass\n",
@@ -396,7 +356,7 @@ def test_check_works_with_pinned_rules_without_sqlite_db(tmp_path: Path) -> None
         "class Repo:\n    def delete_all(self) -> None:\n        return None\n",
         encoding="utf-8",
     )
-    _git(repo, "add", "src/db.py")
+    git(repo, "add", "src/db.py")
 
     # Class-level pinned rule fires when editing Repo.delete_all!
     check_res = runner.invoke(app, ["check", "--staged", "--strict", "--repo", str(repo)])
