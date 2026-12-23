@@ -121,3 +121,22 @@ type Stack[T any] struct{ items []T }
         "Names": ("type", 9, 9),
         "Stack": ("type", 12, 12),
     }
+
+
+def test_go_methods_are_named_after_their_receiver() -> None:
+    source = """\
+package main
+
+func (s *Server) Start() error {
+	return nil
+}
+
+func (Server) Name() string { return "" }
+
+func (c *Client) Start() error { return nil }
+"""
+    assert _spans(source, "main.go") == {
+        "Server.Start": ("method", 3, 5),
+        "Server.Name": ("method", 7, 7),
+        "Client.Start": ("method", 9, 9),
+    }
