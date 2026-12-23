@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from scarfile.checker import check_repository
 from scarfile.cli import app
+from scarfile.mcp_server import check_diff_risk
 from scarfile.store import DEFAULT_DB_RELATIVE_PATH, InvariantRecord, ScarStore
 
 CACHE_V1 = """\
@@ -110,3 +111,15 @@ def test_scanning_again_replaces_scars_from_an_older_version(tmp_path: Path) -> 
         scars = store.get_invariants_for_file("cache/cache.go")
         assert [s.invariant.symbol_id for s in scars] == ["cache/cache.go::Cache.Set"]
         assert len(store.search_invariants("panic")) == 1
+
+
+def test_mcp_diff_risk_names_the_go_method(tmp_path: Path) -> None:
+    repo, fix = _go_repo(tmp_path / "go_repo")
+    (repo / "cache/cache.go").write_text(
+        CACHE_V2.replace("if c.items == nil", "if len(c.items) == 0"), encoding="utf-8"
+    )
+
+    risk = check_diff_risk(git(repo, "diff"), repo_path=str(repo))
+
+    assert risk["modified_files"][0]["touched_symbols"] == ["cache/cache.go::Cache.Set"]
+    assert [w["commit_hash"] for w in risk["warnings"]] == [fix]
