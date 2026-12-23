@@ -82,7 +82,7 @@ Add `scarfile-check` to `.pre-commit-config.yaml` to block commits that touch fr
 ```yaml
 repos:
   - repo: https://github.com/zorzalabs/scarfile
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: scarfile-check
 ```
