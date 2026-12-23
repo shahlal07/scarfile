@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from scarfile.ast_anchor import extract_symbols
+from scarfile.languages import LANGUAGES, LanguageSpec, language_for_file, parser_for
 
 
 def _spans(source: str, file_path: str) -> dict[str, tuple[str, int, int]]:
@@ -56,3 +59,24 @@ const Impl = class {
 def test_typescript_plain_values_are_not_symbols() -> None:
     source = "const limit = 3;\nclass A {\n    size = 1;\n}\n"
     assert _spans(source, "a.ts") == {"A": ("class", 2, 4)}
+
+
+def test_every_registered_extension_belongs_to_one_language() -> None:
+    extensions = [ext for spec in LANGUAGES for ext in spec.extensions]
+    assert len(extensions) == len(set(extensions))
+    for spec in LANGUAGES:
+        for ext in spec.extensions:
+            assert language_for_file(f"src/file{ext}") is spec
+
+
+def test_file_extension_lookup_ignores_case_and_unknown_types() -> None:
+    assert language_for_file("SRC/MAIN.PY") is language_for_file("src/main.py")
+    assert language_for_file("notes.md") is None
+    assert language_for_file("Makefile") is None
+
+
+@pytest.mark.parametrize("spec", LANGUAGES, ids=lambda spec: spec.key)
+def test_every_grammar_loads_with_the_installed_tree_sitter(spec: LanguageSpec) -> None:
+    root = parser_for(spec).parse(b"").root_node
+    assert not root.has_error
+    assert spec.collect_symbols(root, "empty") == []
