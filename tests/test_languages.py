@@ -188,3 +188,27 @@ var (
         "open": ("function", 9, 9),
         "closed": ("function", 9, 9),
     }
+
+
+def test_go_named_closures_belong_to_the_enclosing_function() -> None:
+    source = """\
+package main
+
+func (s *Server) Start() {
+	retry, limit := func() {
+		wait := func() {}
+		wait()
+	}, 3
+	go func() {
+		stop := func() {}
+		stop()
+	}()
+	retry()
+}
+"""
+    assert _spans(source, "main.go") == {
+        "Server.Start": ("method", 3, 13),
+        "Server.Start.retry": ("function", 4, 7),
+        "Server.Start.retry.wait": ("function", 5, 5),
+        "Server.Start.stop": ("function", 9, 9),
+    }

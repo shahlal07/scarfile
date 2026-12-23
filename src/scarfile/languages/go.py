@@ -6,6 +6,15 @@ from tree_sitter import Node
 
 from scarfile.symbols import SymbolInfo, make_symbol, node_text
 
+_KINDS: dict[str, str] = {
+    "function_declaration": "function",
+    "func_literal": "function",
+    "method_declaration": "method",
+    "method_elem": "method",
+    "type_spec": "type",
+    "type_alias": "type",
+}
+
 
 def _receiver_type(method: Node) -> str:
     """Return the type name a method is declared on, e.g. `Server` for `(s *Server)`."""
@@ -20,17 +29,23 @@ def _receiver_type(method: Node) -> str:
     return node_text(node)
 
 
-def _function_values(node: Node) -> list[tuple[str, Node]]:
-    """Return `(name, func literal)` for each function a `var` declaration assigns."""
-    names = node.children_by_field_name("name")
-    values = node.child_by_field_name("value")
-    if values is None:
-        return []
-    return [
-        (node_text(name), value)
-        for name, value in zip(names, values.named_children, strict=False)
-        if value.type == "func_literal"
-    ]
+def _assigned_name(function: Node) -> str:
+    """Return the variable a func literal is assigned to, or "" if it is anonymous."""
+    values = function.parent
+    declaration = values.parent if values is not None else None
+    if values is None or declaration is None or values.type != "expression_list":
+        return ""
+
+    if declaration.type == "var_spec":
+        names = declaration.children_by_field_name("name")
+    elif declaration.type == "short_var_declaration":
+        left = declaration.child_by_field_name("left")
+        names = left.named_children if left is not None else []
+    else:
+        return ""
+
+    position = [node for node in values.named_children if node.type != "comment"].index(function)
+    return node_text(names[position]) if position < len(names) else ""
 
 
 def _walk(
@@ -40,40 +55,20 @@ def _walk(
     scope: tuple[str, ...],
     out: list[SymbolInfo],
 ) -> None:
-    if node.type == "function_declaration":
-        name = node_text(node.child_by_field_name("name"))
-        out.append(
-            make_symbol(node, file_path=file_path, name=name, scope=scope, kind="function")
-        )
-        return
-
-    if node.type == "method_declaration":
-        name = node_text(node.child_by_field_name("name"))
-        receiver = _receiver_type(node)
-        method_scope = (receiver,) if receiver else ()
-        out.append(
-            make_symbol(node, file_path=file_path, name=name, scope=method_scope, kind="method")
-        )
-        return
-
-    if node.type in ("type_spec", "type_alias"):
-        name = node_text(node.child_by_field_name("name"))
-        out.append(make_symbol(node, file_path=file_path, name=name, scope=scope, kind="type"))
-        scope = (*scope, name)
-
-    if node.type == "method_elem":
-        name = node_text(node.child_by_field_name("name"))
-        out.append(
-            make_symbol(node, file_path=file_path, name=name, scope=scope, kind="method")
-        )
-        return
-
-    if node.type == "var_spec":
-        for name, function in _function_values(node):
+    kind = _KINDS.get(node.type)
+    if kind is not None:
+        if node.type == "func_literal":
+            name = _assigned_name(node)
+        else:
+            name = node_text(node.child_by_field_name("name"))
+        if node.type == "method_declaration":
+            receiver = _receiver_type(node)
+            scope = (receiver,) if receiver else ()
+        if name:
             out.append(
-                make_symbol(function, file_path=file_path, name=name, scope=scope, kind="function")
+                make_symbol(node, file_path=file_path, name=name, scope=scope, kind=kind)
             )
-        return
+            scope = (*scope, name)
 
     for child in node.named_children:
         _walk(child, file_path=file_path, scope=scope, out=out)
