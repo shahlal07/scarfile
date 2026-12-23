@@ -28,22 +28,25 @@ def node_text(node: Node | None) -> str:
 
 
 def make_symbol(
+    node: Node,
     *,
     file_path: str,
     name: str,
     scope: tuple[str, ...],
     kind: str,
-    start_line: int,
-    end_line: int,
+    start_line: int | None = None,
 ) -> SymbolInfo:
-    """Build a symbol whose ID is `<file_path>::<scope>.<name>`."""
-    qualname = ".".join((*scope, name)) if scope else name
+    """Build the symbol for a definition node, with the ID `<file_path>::<scope>.<name>`.
+
+    `start_line` moves the start up, for decorators that sit outside the node.
+    """
+    qualname = ".".join((*scope, name))
     return SymbolInfo(
         file_path=file_path,
         name=name,
         qualname=qualname,
         kind=kind,
-        start_line=start_line,
-        end_line=end_line,
+        start_line=start_line if start_line is not None else node.start_point.row + 1,
+        end_line=node.end_point.row + 1,
         symbol_id=f"{file_path}::{qualname}",
     )
