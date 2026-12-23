@@ -15,6 +15,8 @@ def _receiver_type(method: Node) -> str:
     node = receiver.named_children[0].child_by_field_name("type")
     while node is not None and node.type in ("pointer_type", "parenthesized_type"):
         node = node.named_children[0]
+    if node is not None and node.type == "generic_type":
+        node = node.child_by_field_name("type")
     return node_text(node)
 
 

@@ -140,3 +140,14 @@ func (c *Client) Start() error { return nil }
         "Server.Name": ("method", 7, 7),
         "Client.Start": ("method", 9, 9),
     }
+
+
+def test_go_generic_receivers_drop_their_type_parameters() -> None:
+    source = """\
+package main
+
+func (s *Stack[T]) Push(v T) {}
+
+func (p Pair[K, V]) Key() K { return p.k }
+"""
+    assert set(_spans(source, "main.go")) == {"Stack.Push", "Pair.Key"}
