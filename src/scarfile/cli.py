@@ -512,6 +512,48 @@ def explain(
 
 
 @app.command()
+def rules(
+    repo: Annotated[
+        Path,
+        typer.Option("--repo", "-r", help="Path to the git repository."),
+    ] = Path("."),
+) -> None:
+    """List all pinned invariant rules in the repository."""
+    try:
+        repo_root = resolve_repo_root(repo)
+    except GitMinerError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    pinned_rules = RuleStore(repo_root / DEFAULT_RULES_RELATIVE_PATH).load()
+    if not pinned_rules:
+        console.print("[dim]No pinned rules found.[/dim]")
+        return
+
+    table = Table(
+        title=f"Pinned Rules ({len(pinned_rules)})",
+        show_header=True,
+        header_style="bold",
+        show_lines=True,
+    )
+    table.add_column("ID", style="dim", no_wrap=True)
+    table.add_column("Target", style="magenta", overflow="fold")
+    table.add_column("Date", style="dim", no_wrap=True)
+    table.add_column("Rule")
+
+    for rule_item in pinned_rules:
+        short_date = rule_item.created_at[:10] if rule_item.created_at else ""
+        table.add_row(
+            rule_item.id,
+            rule_item.symbol_id or rule_item.file_path,
+            short_date,
+            rule_item.rule,
+        )
+
+    console.print(table)
+
+
+@app.command()
 def mcp() -> None:
     """Start the read-only stdio MCP server for coding agents."""
     from scarfile.mcp_server import run_stdio_server
