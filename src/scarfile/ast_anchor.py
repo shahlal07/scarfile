@@ -10,10 +10,10 @@ from pathlib import Path
 
 import tree_sitter_python
 import tree_sitter_typescript
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Language, Parser
 
-from scarfile.languages import python
-from scarfile.symbols import SymbolInfo, make_symbol, node_text
+from scarfile.languages import python, typescript
+from scarfile.symbols import SymbolInfo
 
 SUPPORTED_PYTHON_EXTENSIONS: frozenset[str] = frozenset({".py"})
 SUPPORTED_TS_EXTENSIONS: frozenset[str] = frozenset({".ts", ".mts", ".cts"})
@@ -28,12 +28,6 @@ _HUNK_HEADER_RE = re.compile(
     r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@"
 )
 _DIFF_GIT_HEADER_RE = re.compile(r'^diff --git (?:"?a/(.+?)"?|a/(\S+)) (?:"?b/(.+?)"?|b/(\S+))$')
-
-_TS_FUNCTION_VALUE_TYPES: frozenset[str] = frozenset(
-    {"arrow_function", "function_expression", "generator_function"}
-)
-_TS_CLASS_VALUE_TYPES: frozenset[str] = frozenset({"class"})
-
 
 @dataclass(frozen=True)
 class DiffHunkRange:
@@ -73,226 +67,6 @@ def _get_language(lang_key: str) -> Language:
     raise ValueError(f"Unsupported language key: {lang_key}")
 
 
-def _walk_typescript_children(
-    parent: Node,
-    *,
-    file_path: str,
-    scope: tuple[str, ...],
-    in_class: bool,
-    out: list[SymbolInfo],
-) -> None:
-    pending_decorator_start: int | None = None
-    for child in parent.children:
-        if not child.is_named:
-            continue
-        if child.type == "decorator":
-            if pending_decorator_start is None:
-                pending_decorator_start = child.start_point.row + 1
-            continue
-        _walk_typescript(
-            child,
-            file_path=file_path,
-            scope=scope,
-            in_class=in_class,
-            out=out,
-            decorator_start=pending_decorator_start,
-        )
-        pending_decorator_start = None
-
-
-def _walk_typescript(
-    node: Node,
-    *,
-    file_path: str,
-    scope: tuple[str, ...],
-    in_class: bool,
-    out: list[SymbolInfo],
-    decorator_start: int | None = None,
-) -> None:
-    node_type = node.type
-
-    if node_type in ("class_declaration", "abstract_class_declaration"):
-        name = node_text(node.child_by_field_name("name"))
-        if name:
-            start_line = (
-                min(decorator_start, node.start_point.row + 1)
-                if decorator_start is not None
-                else node.start_point.row + 1
-            )
-            end_line = node.end_point.row + 1
-            out.append(
-                make_symbol(
-                    file_path=file_path,
-                    name=name,
-                    scope=scope,
-                    kind="class",
-                    start_line=start_line,
-                    end_line=end_line,
-                )
-            )
-            body = node.child_by_field_name("body")
-            if body is not None:
-                _walk_typescript_children(
-                    body,
-                    file_path=file_path,
-                    scope=(*scope, name),
-                    in_class=True,
-                    out=out,
-                )
-            return
-
-    if node_type in ("function_declaration", "generator_function_declaration"):
-        name = node_text(node.child_by_field_name("name"))
-        if name:
-            start_line = (
-                min(decorator_start, node.start_point.row + 1)
-                if decorator_start is not None
-                else node.start_point.row + 1
-            )
-            end_line = node.end_point.row + 1
-            out.append(
-                make_symbol(
-                    file_path=file_path,
-                    name=name,
-                    scope=scope,
-                    kind="function",
-                    start_line=start_line,
-                    end_line=end_line,
-                )
-            )
-            body = node.child_by_field_name("body")
-            if body is not None:
-                _walk_typescript_children(
-                    body,
-                    file_path=file_path,
-                    scope=(*scope, name),
-                    in_class=False,
-                    out=out,
-                )
-            return
-
-    if node_type == "method_definition" and in_class:
-        name = node_text(node.child_by_field_name("name"))
-        if name:
-            start_line = (
-                min(decorator_start, node.start_point.row + 1)
-                if decorator_start is not None
-                else node.start_point.row + 1
-            )
-            end_line = node.end_point.row + 1
-            out.append(
-                make_symbol(
-                    file_path=file_path,
-                    name=name,
-                    scope=scope,
-                    kind="method",
-                    start_line=start_line,
-                    end_line=end_line,
-                )
-            )
-            body = node.child_by_field_name("body")
-            if body is not None:
-                _walk_typescript_children(
-                    body,
-                    file_path=file_path,
-                    scope=(*scope, name),
-                    in_class=False,
-                    out=out,
-                )
-            return
-
-    if node_type in ("public_field_definition", "field_definition") and in_class:
-        name = node_text(node.child_by_field_name("name"))
-        value = node.child_by_field_name("value")
-        if name and value is not None and value.type in _TS_FUNCTION_VALUE_TYPES:
-            start_line = (
-                min(decorator_start, node.start_point.row + 1)
-                if decorator_start is not None
-                else node.start_point.row + 1
-            )
-            end_line = node.end_point.row + 1
-            out.append(
-                make_symbol(
-                    file_path=file_path,
-                    name=name,
-                    scope=scope,
-                    kind="method",
-                    start_line=start_line,
-                    end_line=end_line,
-                )
-            )
-            body = value.child_by_field_name("body")
-            if body is not None:
-                _walk_typescript_children(
-                    body,
-                    file_path=file_path,
-                    scope=(*scope, name),
-                    in_class=False,
-                    out=out,
-                )
-            return
-
-    if node_type == "variable_declarator":
-        name_node = node.child_by_field_name("name")
-        value = node.child_by_field_name("value")
-        if name_node is not None and name_node.type == "identifier" and value is not None:
-            name = node_text(name_node)
-            if name and value.type in _TS_FUNCTION_VALUE_TYPES:
-                start_line = node.start_point.row + 1
-                end_line = node.end_point.row + 1
-                out.append(
-                    make_symbol(
-                        file_path=file_path,
-                        name=name,
-                        scope=scope,
-                        kind="function",
-                        start_line=start_line,
-                        end_line=end_line,
-                    )
-                )
-                body = value.child_by_field_name("body")
-                if body is not None:
-                    _walk_typescript_children(
-                        body,
-                        file_path=file_path,
-                        scope=(*scope, name),
-                        in_class=False,
-                        out=out,
-                    )
-                return
-            if name and value.type in _TS_CLASS_VALUE_TYPES:
-                start_line = node.start_point.row + 1
-                end_line = node.end_point.row + 1
-                out.append(
-                    make_symbol(
-                        file_path=file_path,
-                        name=name,
-                        scope=scope,
-                        kind="class",
-                        start_line=start_line,
-                        end_line=end_line,
-                    )
-                )
-                body = value.child_by_field_name("body")
-                if body is not None:
-                    _walk_typescript_children(
-                        body,
-                        file_path=file_path,
-                        scope=(*scope, name),
-                        in_class=True,
-                        out=out,
-                    )
-                return
-
-    _walk_typescript_children(
-        node,
-        file_path=file_path,
-        scope=scope,
-        in_class=in_class,
-        out=out,
-    )
-
-
 def extract_symbols(source: str, file_path: str) -> list[SymbolInfo]:
     """Extract top-level and nested symbols from source code using Tree-sitter.
 
@@ -310,18 +84,9 @@ def extract_symbols(source: str, file_path: str) -> list[SymbolInfo]:
     if root.has_error:
         return []
 
-    symbols: list[SymbolInfo] = []
     if lang_key == "python":
-        symbols = python.collect_symbols(root, norm_path)
-    else:
-        _walk_typescript_children(
-            root,
-            file_path=norm_path,
-            scope=(),
-            in_class=False,
-            out=symbols,
-        )
-    return symbols
+        return python.collect_symbols(root, norm_path)
+    return typescript.collect_symbols(root, norm_path)
 
 
 def _merge_line_numbers(lines: Sequence[int]) -> list[DiffHunkRange]:
