@@ -12,6 +12,8 @@ import tree_sitter_python
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser
 
+from scarfile.symbols import SymbolInfo, make_symbol, node_text
+
 SUPPORTED_PYTHON_EXTENSIONS: frozenset[str] = frozenset({".py"})
 SUPPORTED_TS_EXTENSIONS: frozenset[str] = frozenset({".ts", ".mts", ".cts"})
 SUPPORTED_TSX_EXTENSIONS: frozenset[str] = frozenset(
@@ -30,19 +32,6 @@ _TS_FUNCTION_VALUE_TYPES: frozenset[str] = frozenset(
     {"arrow_function", "function_expression", "generator_function"}
 )
 _TS_CLASS_VALUE_TYPES: frozenset[str] = frozenset({"class"})
-
-
-@dataclass(frozen=True)
-class SymbolInfo:
-    """Extracted AST symbol with 1-indexed inclusive line span and canonical symbol_id."""
-
-    file_path: str
-    name: str
-    qualname: str
-    kind: str
-    start_line: int
-    end_line: int
-    symbol_id: str
 
 
 @dataclass(frozen=True)
@@ -83,33 +72,6 @@ def _get_language(lang_key: str) -> Language:
     raise ValueError(f"Unsupported language key: {lang_key}")
 
 
-def _node_text(node: Node | None) -> str:
-    if node is None or node.text is None:
-        return ""
-    return node.text.decode("utf-8", errors="replace").strip()
-
-
-def _make_symbol(
-    *,
-    file_path: str,
-    name: str,
-    scope: tuple[str, ...],
-    kind: str,
-    start_line: int,
-    end_line: int,
-) -> SymbolInfo:
-    qualname = ".".join((*scope, name)) if scope else name
-    return SymbolInfo(
-        file_path=file_path,
-        name=name,
-        qualname=qualname,
-        kind=kind,
-        start_line=start_line,
-        end_line=end_line,
-        symbol_id=f"{file_path}::{qualname}",
-    )
-
-
 def _walk_python(
     node: Node,
     *,
@@ -136,14 +98,14 @@ def _walk_python(
             return
 
     if node_type == "class_definition":
-        name = _node_text(node.child_by_field_name("name"))
+        name = node_text(node.child_by_field_name("name"))
         if name:
             start_line, end_line = span_override or (
                 node.start_point.row + 1,
                 node.end_point.row + 1,
             )
             out.append(
-                _make_symbol(
+                make_symbol(
                     file_path=file_path,
                     name=name,
                     scope=scope,
@@ -166,7 +128,7 @@ def _walk_python(
             return
 
     if node_type == "function_definition":
-        name = _node_text(node.child_by_field_name("name"))
+        name = node_text(node.child_by_field_name("name"))
         if name:
             start_line, end_line = span_override or (
                 node.start_point.row + 1,
@@ -174,7 +136,7 @@ def _walk_python(
             )
             kind = "method" if in_class else "function"
             out.append(
-                _make_symbol(
+                make_symbol(
                     file_path=file_path,
                     name=name,
                     scope=scope,
@@ -246,7 +208,7 @@ def _walk_typescript(
     node_type = node.type
 
     if node_type in ("class_declaration", "abstract_class_declaration"):
-        name = _node_text(node.child_by_field_name("name"))
+        name = node_text(node.child_by_field_name("name"))
         if name:
             start_line = (
                 min(decorator_start, node.start_point.row + 1)
@@ -255,7 +217,7 @@ def _walk_typescript(
             )
             end_line = node.end_point.row + 1
             out.append(
-                _make_symbol(
+                make_symbol(
                     file_path=file_path,
                     name=name,
                     scope=scope,
@@ -276,7 +238,7 @@ def _walk_typescript(
             return
 
     if node_type in ("function_declaration", "generator_function_declaration"):
-        name = _node_text(node.child_by_field_name("name"))
+        name = node_text(node.child_by_field_name("name"))
         if name:
             start_line = (
                 min(decorator_start, node.start_point.row + 1)
@@ -285,7 +247,7 @@ def _walk_typescript(
             )
             end_line = node.end_point.row + 1
             out.append(
-                _make_symbol(
+                make_symbol(
                     file_path=file_path,
                     name=name,
                     scope=scope,
@@ -306,7 +268,7 @@ def _walk_typescript(
             return
 
     if node_type == "method_definition" and in_class:
-        name = _node_text(node.child_by_field_name("name"))
+        name = node_text(node.child_by_field_name("name"))
         if name:
             start_line = (
                 min(decorator_start, node.start_point.row + 1)
@@ -315,7 +277,7 @@ def _walk_typescript(
             )
             end_line = node.end_point.row + 1
             out.append(
-                _make_symbol(
+                make_symbol(
                     file_path=file_path,
                     name=name,
                     scope=scope,
@@ -336,7 +298,7 @@ def _walk_typescript(
             return
 
     if node_type in ("public_field_definition", "field_definition") and in_class:
-        name = _node_text(node.child_by_field_name("name"))
+        name = node_text(node.child_by_field_name("name"))
         value = node.child_by_field_name("value")
         if name and value is not None and value.type in _TS_FUNCTION_VALUE_TYPES:
             start_line = (
@@ -346,7 +308,7 @@ def _walk_typescript(
             )
             end_line = node.end_point.row + 1
             out.append(
-                _make_symbol(
+                make_symbol(
                     file_path=file_path,
                     name=name,
                     scope=scope,
@@ -370,12 +332,12 @@ def _walk_typescript(
         name_node = node.child_by_field_name("name")
         value = node.child_by_field_name("value")
         if name_node is not None and name_node.type == "identifier" and value is not None:
-            name = _node_text(name_node)
+            name = node_text(name_node)
             if name and value.type in _TS_FUNCTION_VALUE_TYPES:
                 start_line = node.start_point.row + 1
                 end_line = node.end_point.row + 1
                 out.append(
-                    _make_symbol(
+                    make_symbol(
                         file_path=file_path,
                         name=name,
                         scope=scope,
@@ -398,7 +360,7 @@ def _walk_typescript(
                 start_line = node.start_point.row + 1
                 end_line = node.end_point.row + 1
                 out.append(
-                    _make_symbol(
+                    make_symbol(
                         file_path=file_path,
                         name=name,
                         scope=scope,
