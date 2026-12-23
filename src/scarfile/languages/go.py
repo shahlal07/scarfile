@@ -64,7 +64,7 @@ def _walk(
         if node.type == "method_declaration":
             receiver = _receiver_type(node)
             scope = (receiver,) if receiver else ()
-        if name:
+        if name and name != "_":
             out.append(
                 make_symbol(node, file_path=file_path, name=name, scope=scope, kind=kind)
             )

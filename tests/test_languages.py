@@ -212,3 +212,18 @@ func (s *Server) Start() {
         "Server.Start.retry.wait": ("function", 5, 5),
         "Server.Start.stop": ("function", 9, 9),
     }
+
+
+def test_go_blank_identifier_is_not_a_symbol() -> None:
+    source = """\
+package main
+
+var _ = func() {}
+
+func _() {}
+
+func setup() {
+	_ = 1
+}
+"""
+    assert set(_spans(source, "main.go")) == {"setup"}
