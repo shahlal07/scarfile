@@ -20,6 +20,19 @@ def _receiver_type(method: Node) -> str:
     return node_text(node)
 
 
+def _function_values(node: Node) -> list[tuple[str, Node]]:
+    """Return `(name, func literal)` for each function a `var` declaration assigns."""
+    names = node.children_by_field_name("name")
+    values = node.child_by_field_name("value")
+    if values is None:
+        return []
+    return [
+        (node_text(name), value)
+        for name, value in zip(names, values.named_children, strict=False)
+        if value.type == "func_literal"
+    ]
+
+
 def _walk(
     node: Node,
     *,
@@ -53,6 +66,13 @@ def _walk(
         out.append(
             make_symbol(node, file_path=file_path, name=name, scope=scope, kind="method")
         )
+        return
+
+    if node.type == "var_spec":
+        for name, function in _function_values(node):
+            out.append(
+                make_symbol(function, file_path=file_path, name=name, scope=scope, kind="function")
+            )
         return
 
     for child in node.named_children:

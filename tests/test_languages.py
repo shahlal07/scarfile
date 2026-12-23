@@ -168,3 +168,23 @@ type Store interface {
         "Store.Get": ("method", 5, 5),
         "Store.Put": ("method", 6, 6),
     }
+
+
+def test_go_function_variables() -> None:
+    source = """\
+package main
+
+var handler = func(id int) int {
+	return id
+}
+
+var (
+	limit        = 3
+	open, closed = func() {}, func() {}
+)
+"""
+    assert _spans(source, "main.go") == {
+        "handler": ("function", 3, 5),
+        "open": ("function", 9, 9),
+        "closed": ("function", 9, 9),
+    }
